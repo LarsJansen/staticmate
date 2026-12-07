@@ -193,6 +193,73 @@ OAuth clients may also use the advertised revocation endpoint. Before disabling 
 
 Create the intended article and image directories before granting permissions. For example, run `bin/configure-site.php` as the dedicated service account with `--article-directory articles --add-editable index.html` (dry run first, then repeat with `--apply`). Add `--template-file /path/to/private/template.html` for Markdown with `{{title}}` and one `{{content}}` placeholder. Only add existing files you actually want the service to be able to replace. Choose an appropriate `--images-directory` for optional image staging. Keep the site's other files read-only to this account wherever possible.
 
+## Production security hardening
+
+Treat the PHP worker as a separate trust boundary, not merely an authenticated application. On a shared VPS, a fault in one application should not expose the credentials or executable code of another. Prefer a dedicated service or isolated container/VM where practical. The following examples use the generic paths above; adapt them to the actual installation.
+
+### Restrict the PHP-FPM pool
+
+Add these settings to the dedicated StaticMate pool (not the global PHP configuration):
+
+```ini
+php_admin_flag[log_errors] = on
+php_admin_value[memory_limit] = 128M
+php_admin_value[max_execution_time] = 60
+request_terminate_timeout = 90s
+php_admin_value[open_basedir] = /opt/staticmate:/srv/www/example:/srv/staticmate-state:/tmp:/etc/ssl/certs
+```
+
+These are starting limits, not guarantees or universal sizing recommendations. Adjust memory, request duration and worker count for your image sizes, publication workload and available RAM. Include any required private template, custom configuration, CA bundle and upload/temp paths explicitly; resolve symlinks and test the effective paths. Prefer a dedicated private temporary directory where supported. Back up the pool configuration, run `sudo php-fpm8.3 -t`, then `sudo systemctl reload php8.3-fpm`. Restore the backup and reload if legitimate operations fail.
+
+`open_basedir` is defence in depth for PHP filesystem operations, not an operating-system sandbox. It does not replace Unix permissions, process isolation, or network egress controls. Avoid granting the worker access to other applications' secrets even if this PHP restriction is active.
+
+### Audit effective permissions
+
+Run these read-only checks as an administrator; they report paths, not file contents:
+
+```sh
+id staticmate
+sudo stat -c '%A %U:%G %n' /opt/staticmate/config.json /srv/staticmate-state
+sudo -u staticmate find /opt/staticmate -writable -print
+sudo -u www-data test ! -r /opt/staticmate/config.json
+sudo -u www-data test ! -x /srv/staticmate-state
+```
+
+Expect no writable application files **or directories**. The final two commands should succeed (exit status zero). Check the actual Apache account if different. Verify application code and its ancestors cannot be replaced by the worker, and that secrets are readable only by the intended accounts.
+
+For each unrelated application, inspect effective access to its private configuration, credentials, database files and writable paths. For example, using the actual private paths of another local application:
+
+```sh
+sudo -u staticmate test ! -r /srv/other-app/.env
+sudo -u staticmate find /srv/other-app -writable -print
+```
+
+The first check should succeed for an existing secret file; the second should produce no writable paths. Inspect ACLs, group memberships and inaccessible ancestors as appropriate. A filename search alone is not a complete secrets audit. Do not print credentials, blindly change other applications' permissions or treat public HTML as secret.
+
+### Keep executable code outside writable publishing trees
+
+Disable PHP and other executable handlers, SSI, CGI, directory indexes and .htaccess overrides throughout the static tree on both HTTP and HTTPS virtual hosts. Redirect HTTP to HTTPS, including the service endpoint. Verify Apache's effective configuration, inherited handlers and any URL-specific exceptions. See [apache.example.conf](apache.example.conf).
+
+A mixed static/dynamic site needs extra care: preferably keep executable scripts outside the publishing tree and route only explicit endpoints to them. If executable directories must remain inside the site, ensure the worker cannot modify files **or rename or replace any ancestor directory**, including through symlinks. A read-only child directory alone is insufficient when its parent is writable. A separate mount or properly designed filesystem permissions are preferable; on a supported Linux filesystem, an immutable attribute on a dedicated root-owned executable directory can provide additional protection where a writable publishing parent is unavoidable.
+
+For example, only after reviewing the directory and its ownership, and only if it is not a publishing target:
+
+```sh
+sudo lsattr -d /srv/www/example/api
+sudo chattr +i /srv/www/example/api
+sudo lsattr -d /srv/www/example/api
+```
+
+This protects the directory entry against removal/replacement and blocks changes to its contents as directory entries; it does not make existing child files immutable or compensate for writable child files or replaceable higher ancestors. Verify all those boundaries separately. Do not apply this recursively or to the entire publishing tree. For authorised maintenance, temporarily remove the attribute with `sudo chattr -i /srv/www/example/api`, perform the update, then restore it and recheck permissions. Record this operational requirement and test backups and restores. If the filesystem does not support immutable attributes, choose a different isolation design.
+
+### Verify after hardening
+
+- Confirm the worker cannot write its application, configuration, executable directories, or unrelated applications, and cannot read unrelated private credentials.
+- Confirm private state/configuration are outside web roots and inaccessible over HTTP; confirm unauthenticated MCP requests fail.
+- Check Apache and PHP-FPM configuration and service health, HTTP-to-HTTPS redirection, and ordinary website pages.
+- On a disposable site, exercise authentication, new and existing article previews, valid and malformed image inputs, publication preparation, independent approval, actual publication and rollback. Test remote downloads separately if enabled.
+- Verify limits and logging, and keep rollback copies of configuration outside web roots. Recheck isolation after changes to hosting, paths or executable endpoints.
+
 ## Verification before live use
 
 Verify that the public site still works without PHP-FPM, the MCP endpoint rejects unauthenticated requests, source/configuration/state are not served over HTTP, the worker cannot write its own source or other sites, and PHP/SSI/CGI execution is disabled throughout the static document tree. Test a new article, an existing edit, an incorrect password, a stale request and a rollback against a disposable site. Review proxy forwarding, TLS, request limits, resource limits and backups. Do not enable remote image downloads unless required; allow only necessary trusted hostnames and use egress restrictions where practical.
