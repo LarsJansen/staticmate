@@ -75,6 +75,9 @@ final class ApprovalServer
             return $this->html($this->resultPage($review['status'], $review['publicationId']), 200, raw: true);
         }
         $session = $this->store->createSession($requestId, $this->peer($request));
+        if ($session === null) {
+            return $this->html('Review temporarily limited. Try again later.', 429, ['Retry-After' => '900']);
+        }
         $form = '';
         if ($this->ownerPasswordHash === null) {
             $form = '<p>Owner approval password is not configured. Publication is disabled.</p>';

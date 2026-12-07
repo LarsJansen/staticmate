@@ -36,3 +36,18 @@ jobs:
           persist-credentials: false
       - name: Audit locked Composer dependencies
         run: composer audit --locked --no-interaction
+
+  secrets:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan reachable Git history for credentials
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y gitleaks
+          gitleaks version
+          gitleaks detect --source . --log-opts="--all" --redact --no-banner

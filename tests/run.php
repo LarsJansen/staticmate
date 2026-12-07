@@ -160,6 +160,32 @@ foreach ([
             $cleanupStore->createRequest(['type' => 'publication'], []);
             check(!is_dir("$tmp/cleanup-private/approvals/{$oldApproval['id']}"),
                 'Preparing an approval lazily removes week-old terminal approval bundles');
+            $boundedApproval = $cleanupStore->createRequest(['type' => 'publication'], []);
+            $firstSession = $cleanupStore->createSession($boundedApproval['id'], '192.0.2.1');
+            for ($i = 1; $i < 20; ++$i) {
+                check($cleanupStore->createSession($boundedApproval['id'], '192.0.2.1') !== null,
+                    'Approval session admitted within peer limit');
+            }
+            check($cleanupStore->createSession($boundedApproval['id'], '192.0.2.1') === null,
+                'Approval session creation is bounded per peer');
+            check($cleanupStore->consumeSession($firstSession['handle'], $firstSession['csrf']) !== null
+                && $cleanupStore->consumeSession($firstSession['handle'], $firstSession['csrf']) === null,
+                'Approval session can be consumed exactly once');
+            check($cleanupStore->createSession($boundedApproval['id'], '192.0.2.1') !== null,
+                'Consuming a session frees capacity');
+            for ($i = 1; $i <= 108; ++$i) {
+                check($cleanupStore->createSession($boundedApproval['id'], "198.51.100.$i") !== null,
+                    'Approval session admitted within global limit');
+            }
+            check($cleanupStore->createSession($boundedApproval['id'], '203.0.113.1') === null,
+                'Approval session creation has a global storage bound');
+            $cleanupStore->recordLoginFailure($firstSession['handle'], '192.0.2.1');
+            $cleanupClock += 901;
+            $freshApproval = $cleanupStore->createRequest(['type' => 'publication'], []);
+            check($cleanupStore->createSession($freshApproval['id'], '192.0.2.1') !== null
+                && count(glob("$tmp/cleanup-private/approvals/session-*.json")) === 1
+                && count(glob("$tmp/cleanup-private/approvals/rate-*.json")) === 0,
+                'Expired approval sessions and login rate state are pruned');
         }
         $request = function ($method, $path, $auth = '', $body = '', $headers = []) use ($app, $serviceUrl) {
             return $app->handle(new ServerRequest($method, $serviceUrl . $path, $headers + [

@@ -7,6 +7,8 @@ final class ApprovalStore
 {
     private const SESSION_TTL = 900;
     private const LOGIN_LIMIT = 5;
+    private const MAX_BROWSER_SESSIONS = 128;
+    private const MAX_PEER_SESSIONS = 20;
     private readonly string $root;
     private readonly \Closure $clock;
 
@@ -135,17 +137,49 @@ final class ApprovalStore
         }
     }
 
-    public function createSession(string $requestId, string $peer): array
+    public function createSession(string $requestId, string $peer): ?array
     {
         $this->requireId($requestId);
-        $handle = bin2hex(random_bytes(32));
-        $csrf = bin2hex(random_bytes(32));
-        $now = ($this->clock)();
-        $session = ['request_id' => $requestId, 'csrf_hash' => hash('sha256', $csrf),
-            'peer_hash' => hash('sha256', 'peer:' . $peer), 'failures' => 0,
-            'created_at' => $now, 'expires_at' => $now + self::SESSION_TTL];
-        $this->writeNamed('session-' . hash('sha256', $handle), $session);
-        return ['handle' => $handle, 'csrf' => $csrf];
+        return $this->locked(function () use ($requestId, $peer): ?array {
+            $now = ($this->clock)();
+            $peerHash = hash('sha256', 'peer:' . $peer);
+            $sessionPaths = glob($this->root . '/session-*.json');
+            $ratePaths = glob($this->root . '/rate-*.json');
+            if ($sessionPaths === false || $ratePaths === false) {
+                throw new Problem('Cannot inspect private approval browser state.');
+            }
+            $live = 0;
+            $peerLive = 0;
+            foreach ($sessionPaths as $path) {
+                $name = basename($path, '.json');
+                $session = $this->readNamed($name);
+                if ($session === null || ($session['expires_at'] ?? 0) < $now) {
+                    $this->removeNamed($name);
+                    continue;
+                }
+                ++$live;
+                if (($session['peer_hash'] ?? null) === $peerHash) {
+                    ++$peerLive;
+                }
+            }
+            foreach ($ratePaths as $path) {
+                $name = basename($path, '.json');
+                $rate = $this->readNamed($name);
+                if ($rate === null || ($rate['started_at'] ?? 0) + self::SESSION_TTL < $now) {
+                    $this->removeNamed($name);
+                }
+            }
+            if ($live >= self::MAX_BROWSER_SESSIONS || $peerLive >= self::MAX_PEER_SESSIONS) {
+                return null;
+            }
+            $handle = bin2hex(random_bytes(32));
+            $csrf = bin2hex(random_bytes(32));
+            $session = ['request_id' => $requestId, 'csrf_hash' => hash('sha256', $csrf),
+                'peer_hash' => $peerHash, 'failures' => 0,
+                'created_at' => $now, 'expires_at' => $now + self::SESSION_TTL];
+            $this->writeNamed('session-' . hash('sha256', $handle), $session);
+            return ['handle' => $handle, 'csrf' => $csrf];
+        });
     }
 
     public function session(string $handle): ?array
@@ -172,12 +206,14 @@ final class ApprovalStore
 
     public function consumeSession(string $handle, string $csrf): ?array
     {
-        if (!$this->verifyCsrf($handle, $csrf)) {
-            return null;
-        }
-        $session = $this->session($handle);
-        $this->removeNamed('session-' . hash('sha256', $handle));
-        return $session;
+        return $this->locked(function () use ($handle, $csrf): ?array {
+            if (!$this->verifyCsrf($handle, $csrf)) {
+                return null;
+            }
+            $session = $this->session($handle);
+            $this->removeNamed('session-' . hash('sha256', $handle));
+            return $session;
+        });
     }
 
     public function recordLoginFailure(string $handle, string $peer): void
