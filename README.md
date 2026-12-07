@@ -8,7 +8,7 @@ StaticMate is the result. It is a self-hosted PHP service exposing a narrowly sc
 
 This is a developer-oriented source release, not a hosted product, a new site generator or a universal installer.
 
-> **Release preparation:** this private candidate has not yet passed its final release security and deployment checks. Do not deploy it as a verified release.
+> **Release status:** early developer release. Regression and security scanning checks have passed for the release candidate, but installations require their own security review and testing. No independent penetration test or guarantee of security is claimed.
 
 ## How it works
 
