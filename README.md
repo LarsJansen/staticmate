@@ -1,5 +1,7 @@
 # StaticMate
 
+[![CI](https://github.com/LarsJansen/staticmate/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/LarsJansen/staticmate/actions/workflows/test.yml) [![PHP 8.3+](https://img.shields.io/badge/PHP-8.3%2B-777BB4?style=flat-square&logo=php&logoColor=white)](https://www.php.net/) [![Licence: GPL-3.0-only](https://img.shields.io/badge/licence-GPL--3.0--only-3DA639?style=flat-square)](LICENSE) [![MCP](https://img.shields.io/badge/protocol-MCP-5267A3?style=flat-square)](docs/MCP.md) [![Self-hosted](https://img.shields.io/badge/deployment-self--hosted-243746?style=flat-square)](INSTALL.md) [![Human approval](https://img.shields.io/badge/publishing-human%20approved-B7791F?style=flat-square)](SECURITY.md)
+
 **AI-assisted publishing for an existing static website, without another CMS.**
 
 StaticMate began as a small publishing backend for [Old Stack Journal](https://oldstackjournal.com/). After moving the site from WordPress to ordinary static HTML, I wanted to keep the convenience of publishing with an AI assistant without putting a database, content management system or AI service back in the public request path.
@@ -53,7 +55,7 @@ The reference deployment is PHP 8.3+ on a Linux VPS with Apache, PHP-FPM, Compos
 4. Use `bin/configure-site.php` locally to validate and apply the site policy. Configure and test against a disposable site first.
 5. Connect an MCP client, verify unauthenticated requests are rejected, and rehearse publication and rollback before allowing writes to a real site.
 
-Read [INSTALL.md](INSTALL.md) for the full manual deployment and verification procedure. It is not safe to copy an example virtual host or permissions blindly onto a production server.
+Read [INSTALL.md](INSTALL.md) for the full manual deployment and verification procedure, including [production security hardening](INSTALL.md#production-security-hardening). It is not safe to copy an example virtual host or permissions blindly onto a production server.
 
 ## Documentation
 
@@ -61,6 +63,7 @@ Read [INSTALL.md](INSTALL.md) for the full manual deployment and verification pr
 - [Architecture and data flow](docs/ARCHITECTURE.md)
 - [MCP tools and example workflows](docs/MCP.md)
 - [Security model and disclosure guidance](SECURITY.md)
+- [Production security hardening and permission checks](INSTALL.md#production-security-hardening)
 
 ## Scope and limitations
 
