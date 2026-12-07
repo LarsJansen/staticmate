@@ -2,6 +2,8 @@
 
 Connect to the configured service origin and optional prefix followed by `/mcp` using Streamable HTTP. Send the configured bearer credential or complete the documented OAuth flow. The server publishes JSON schemas through MCP discovery; use those schemas rather than assuming every client presents inputs identically.
 
+Keep credentials and preview/review URLs private. Test a disposable site before enabling production publishing; see [deployment hardening and verification](../INSTALL.md#production-security-hardening). An approval page loading successfully does not by itself establish that publication or rollback succeeds.
+
 ## MCP tools
 
 StaticMate exposes exactly eleven tools:
@@ -60,7 +62,7 @@ For a featured image, first call the existing `upload_image` with that preview's
 {"id":"<preview-id>","featuredImage":{"imageId":"<staged-image-id>","alt":"Description of the image"}}
 ```
 
-This uses the OSJ theme's original `div.featured-image` immediately after the article header. It updates the visible image, dimensions, alternative text, Open Graph, Twitter/X and relevant article/WebPage structured data. `removeFeaturedImage:true` removes those references; it cannot be combined with `featuredImage`. Previously published image files are retained when replacing/removing references. Inline images use exact HTML patches with the final `url` from `upload_image`; Markdown body replacement can use that URL too. Private previews rewrite staged URLs to the protected asset route, while publication keeps final public URLs. The image-upload implementation, native file metadata, Base64 format, validation and exact-host download policy are unchanged. Hostnames remain environment-specific private configuration.
+This uses the OSJ theme's original `div.featured-image` immediately after the article header. It updates the visible image, dimensions, alternative text, Open Graph, Twitter/X and relevant article/WebPage structured data. `removeFeaturedImage:true` removes those references; it cannot be combined with `featuredImage`. Previously published image files are retained when replacing/removing references. Inline images use exact HTML patches with the final `url` from `upload_image`; Markdown body replacement can use that URL too. Private previews rewrite staged URLs to the protected asset route, while publication keeps final public URLs. The native file metadata and Base64 formats are unchanged; remote downloads remain subject to exact-host allowlisting, global-address validation, DNS pinning, TLS verification and fail-closed transport configuration. Hostnames remain environment-specific private configuration.
 
 Review the latest preview, then call `request_publication` with its exact current `revision` and **all referenced staged `imageIds`**. OSJ generates listing changes automatically; omit manual `replacements`. The password-protected review explicitly labels an existing-article update, identifies destinations and staged images, and shows changed source regions plus complete before/proposed sources. Independent browser approval remains mandatory. No public file changes before approval.
 
