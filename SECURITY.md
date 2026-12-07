@@ -18,4 +18,4 @@ Please do not open a public issue containing a suspected exploit, live credentia
 
 ## Release status
 
-This candidate requires completion of regression tests, dependency scanning, source/history secret scanning and review of the production deployment boundary before public release. No claim of a comprehensive security audit or independent penetration test is made.
+The release candidate has passed automated regression tests, dependency scanning and source/history secret scanning. Its production-derived implementation has also undergone targeted security review and deployment hardening. These checks do not certify other installations or constitute a comprehensive security audit or independent penetration test. Administrators must verify their own deployment boundaries.
