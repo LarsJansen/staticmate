@@ -1,0 +1,27 @@
+{
+    "site_root": "/srv/www/example",
+    "state_dir": "/srv/staticmate-state",
+    "site_url": "https://www.example.com",
+    "service_url": "https://mate.example.com",
+    "service_path_prefix": "",
+    "max_file_bytes": 262144,
+    "max_replacements": 32,
+    "max_publication_bytes": 2097152,
+    "max_image_bytes": 5242880,
+    "max_image_pixels": 24000000,
+    "max_images_per_draft": 16,
+    "max_approval_bytes": 33554432,
+    "approval_request_ttl": 1800,
+    "image_download_hosts": [],
+    "mcp_token": "<replace-with-64-random-hex-characters>",
+    "owner_password_hash": null,
+    "oauth": {
+        "client_id": "staticmate-chatgpt",
+        "redirect_uris": [
+            "https://chatgpt.com/connector_platform_oauth_redirect"
+        ],
+        "owner_password_hash": "<replace-with-password_hash-output>",
+        "read_scope": "staticmate:read",
+        "write_scope": "staticmate:write"
+    }
+}
