@@ -117,6 +117,25 @@ try {
     $now += 901;
     oauthCheck($store->loginRetryAfter($rotatedSession['handle'], '192.0.2.10') === 0, 'Login throttle expires');
 
+    $reservationNow = $now;
+    $reservationRoot = "$tmp/login-reservations";
+    mkdir($reservationRoot);
+    $reservationStore = new OAuthStore($reservationRoot, static function () use (&$reservationNow): int { return $reservationNow; });
+    $reservedSession = $reservationStore->createSession($authorization, '192.0.2.70');
+    for ($attempt = 1; $attempt <= 5; ++$attempt) {
+        oauthCheck($reservationStore->reserveLoginAttempt($reservedSession['handle'], '192.0.2.70') === 0,
+            'Password attempt is reserved before verification');
+    }
+    oauthCheck($reservationStore->reserveLoginAttempt($reservedSession['handle'], '192.0.2.70') > 0,
+        'Sixth in-flight attempt is rejected without waiting for failures to be recorded');
+    $secondSession = $reservationStore->createSession($authorization, '192.0.2.70');
+    oauthCheck($reservationStore->reserveLoginAttempt($secondSession['handle'], '192.0.2.70') > 0,
+        'Opening a second session does not reset the per-peer attempt budget');
+    $reservationNow += 901;
+    $freshSession = $reservationStore->createSession($authorization, '192.0.2.70');
+    oauthCheck($reservationStore->reserveLoginAttempt($freshSession['handle'], '192.0.2.70') === 0,
+        'Password attempt budget resets after the throttle window');
+
     $limitNow = $now;
     $peerLimitRoot = "$tmp/peer-limit";
     mkdir($peerLimitRoot);

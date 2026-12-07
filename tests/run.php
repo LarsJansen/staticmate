@@ -939,6 +939,15 @@ foreach ([
 }
 rejected(fn () => (new ImageDownloader(['files.example.test'], 1024,
     static fn (): array => ['93.184.216.34', '10.0.0.1'], $pinnedTransport))->download('https://files.example.test/image.png'), 'unsafe');
+foreach (['100.64.0.1', '198.18.0.1', '192.0.2.1', '169.254.169.254', '224.0.0.1', '::ffff:127.0.0.1', '2001:db8::1', 'ff02::1'] as $unsafeAddress) {
+    rejected(fn () => (new ImageDownloader(['files.example.test'], 1024,
+        static fn (): array => ['93.184.216.34', $unsafeAddress], $pinnedTransport))
+        ->download('https://files.example.test/image.png'), 'unsafe');
+}
+check((new ImageDownloader(['files.example.test'], 1024,
+    static fn (): array => ['2606:4700:4700::1111'], $pinnedTransport))
+    ->download('https://files.example.test/image.png') === 'pinned:files.example.test:2606:4700:4700::1111',
+    'Downloader accepts a globally routable unicast IPv6 address');
 rejected(fn () => (new ImageDownloader(['files.example.test'], 1024, $publicResolver,
     static fn (): array => ['status' => 302, 'headers' => ['location' => 'https://127.0.0.1/'], 'body' => '']))
     ->download('https://files.example.test/image.png'), 'redirect');

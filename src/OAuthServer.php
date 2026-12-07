@@ -251,13 +251,12 @@ final class OAuthServer
     private function login(ServerRequestInterface $request, string $handle, string $csrf, array $session, array $form): ResponseInterface
     {
         $peer = (string) ($request->getServerParams()['REMOTE_ADDR'] ?? 'unknown');
-        $retry = $this->store->loginRetryAfter($handle, $peer);
+        $retry = $this->store->reserveLoginAttempt($handle, $peer);
         if ($retry > 0) {
             return $this->html($this->loginPage($csrf, true), 429, null, ['Retry-After' => (string) $retry]);
         }
         $password = $form['password'] ?? null;
         if (!is_string($password) || !password_verify($password, $this->config->ownerPasswordHash)) {
-            $this->store->recordLoginFailure($handle, $peer);
             $retry = $this->store->loginRetryAfter($handle, $peer);
             return $this->html($this->loginPage($csrf, true), $retry > 0 ? 429 : 401, null,
                 $retry > 0 ? ['Retry-After' => (string) $retry] : []);

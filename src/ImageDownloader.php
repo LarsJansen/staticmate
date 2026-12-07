@@ -101,8 +101,14 @@ final class ImageDownloader
 
     private function publicAddress(string $address): bool
     {
-        return filter_var($address, FILTER_VALIDATE_IP,
-            FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) !== false;
+        if (filter_var($address, FILTER_VALIDATE_IP, FILTER_FLAG_GLOBAL_RANGE) === false) {
+            return false;
+        }
+        // Global-range validation alone does not exclude multicast.
+        $packed = inet_pton($address);
+        return $packed !== false && (strlen($packed) === 4
+            ? (ord($packed[0]) & 0xf0) !== 0xe0
+            : ord($packed[0]) !== 0xff);
     }
 
     private function curl(string $url, string $host, string $ip, int $maxBytes): array
