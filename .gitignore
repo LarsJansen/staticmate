@@ -1,0 +1,12 @@
+/vendor/
+/config.json
+/.test-*/
+/.superpowers/
+/.env
+/.env.*
+!/\.env.example
+/state/
+/dist/
+*.pem
+*.key
+*.log
