@@ -12,6 +12,12 @@ StaticMate is a single-owner publishing service. Its security relies on correct 
 - Keep remote image downloads disabled unless needed, with exact trusted hosts and outbound firewall restrictions if available. Set PHP memory/time limits, worker and request-rate limits, and monitor disk use. Re-encoding images reduces risk but does not replace patching the image libraries.
 - Use one instance per site tree. Coordinate other writers. Keep the private state directory on the same filesystem as the site, with no shared write access. Back up state and site together and test restoration.
 
+## Additional production isolation
+
+Follow the [production security hardening guide](INSTALL.md#production-security-hardening). Verify effective permissions as the service account, not just ownership or mode bits. In particular, protect executable files and every replaceable ancestor from the publishing worker; prefer keeping executable code outside writable publishing trees. Disable overrides and unintended execution on both HTTP and HTTPS hosts. Restrict PHP filesystem access using a pool-specific `open_basedir` where appropriate, but do not treat it as a sandbox. Use operating-system isolation and least privilege, including read restrictions on unrelated credentials. Resource limits and a private temporary directory are useful additional controls.
+
+Optional Linux immutable directory protection is described in the installation guide for mixed sites; it is not required for a correctly isolated static-only deployment and must be accounted for during maintenance.
+
 ## Responsible disclosure
 
 Please do not open a public issue containing a suspected exploit, live credentials, private site details or a proof of concept against a real installation. Contact the maintainer privately through a verified channel and include the affected version, a minimal reproduction using a disposable test site, and the impact. A dedicated reporting address has not been established here. No guaranteed response time is implied.
