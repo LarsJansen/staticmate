@@ -18,6 +18,10 @@ A static bearer has the full MCP tool set; OAuth can restrict tool access to rea
 
 This is a recoverable multi-file transaction, not a database transaction or atomic visibility guarantee for visitors. Locking assumes cooperative writers and normal local filesystem semantics. The service account and local administrator are trusted; its OS-level access must not exceed the intended site and private state. Preview links and review links are secret capabilities for viewing content, not authorization to publish.
 
+## Deployment trust boundary
+
+The publishing worker needs only the application, configured static site, private state and necessary runtime resources. Its operating-system permissions must protect unrelated private data, executable code and replaceable ancestors, not just individual files. Pool-specific filesystem restrictions and resource limits are additional controls, not substitutes for OS isolation. See the [production security hardening guide](../INSTALL.md#production-security-hardening) for verification and mixed-site precautions.
+
 ## Optional site adapter
 
 The OSJ profile is disabled unless `site_profile` is explicitly set to `osj` in private configuration. It uses site-specific categories, author/theme identity, template markup, archive, feed, sitemap and search-index conventions. It is included as an example rather than a general abstraction. Inspect `src/OsjPublishing.php` and `tests/osj.php`/`tests/editing.php` if adapting it. The optional OSJ CLI rehearsal scripts are intended for operators working with a compatible local export, not generic installation. Never run a staging rehearsal against an unverified production configuration.
