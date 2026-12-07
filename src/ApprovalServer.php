@@ -67,14 +67,14 @@ final class ApprovalServer
     private function review(ServerRequestInterface $request, string $requestId): ResponseInterface
     {
         try {
-            $review = $this->site->requestReview($requestId);
+            $review = $this->site->requestReview($requestId, $this->peer($request));
         } catch (Problem) {
             return $this->html('Review unavailable.', 404);
         }
         if ($review['status'] !== 'pending') {
             return $this->html($this->resultPage($review['status'], $review['publicationId']), 200, raw: true);
         }
-        $session = $this->store->createSession($requestId, $this->peer($request));
+        $session = $review['session'];
         if ($session === null) {
             return $this->html('Review temporarily limited. Try again later.', 429, ['Retry-After' => '900']);
         }
@@ -193,16 +193,19 @@ final class ApprovalServer
         }
         $peer = $this->peer($request);
         $retry = $this->store->reserveLoginAttempt($handle, $peer);
+        if ($retry === null) {
+            return $this->html('Approval session already consumed or expired.', 409);
+        }
         if ($retry > 0) {
             return $this->html('Authentication temporarily limited.', 429, ['Retry-After' => (string) $retry]);
         }
         if (!password_verify($form['password'], $this->ownerPasswordHash)) {
             return $this->html('Owner authentication failed.', 401);
         }
-        $this->store->releaseSuccessfulLogin($handle, $peer);
         if ($this->store->consumeSession($handle, $form['csrf']) === null) {
             return $this->html('Approval session already consumed.', 409);
         }
+        $this->store->releaseSuccessfulLogin($peer);
         try {
             $result = $this->site->executeRequest($requestId);
             $label = $status['type'] === 'rollback' ? 'Rolled back' : 'Published';

@@ -80,14 +80,14 @@ final class OAuthStore
         return $session !== null && hash_equals($session['csrf_hash'], self::digest($csrf));
     }
 
-    /** @return array{handle:string,csrf:string} */
-    public function authenticateSession(string $handle): array
+    /** @return array{handle:string,csrf:string}|null */
+    public function authenticateSession(string $handle): ?array
     {
-        return $this->mutate(function (array &$state) use ($handle): array {
+        return $this->mutate(function (array &$state) use ($handle): ?array {
             $key = self::digest($handle);
             $session = $state['sessions'][$key] ?? null;
             if (!is_array($session) || ($session['expires_at'] ?? 0) <= $this->now()) {
-                throw new Problem('OAuth owner session expired.');
+                return null;
             }
             unset($state['sessions'][$key]);
             $newHandle = self::opaque();
@@ -115,54 +115,42 @@ final class OAuthStore
         });
     }
 
-    public function recordLoginFailure(string $handle, string $peer): void
+    // The legacy failures fields also count in-flight and successful attempts.
+    public function reserveLoginAttempt(string $handle, string $peer): ?int
     {
-        $this->mutate(function (array &$state) use ($handle, $peer): null {
-            $this->incrementLoginAttempts($state, $handle, $peer);
-            return null;
-        });
-    }
-
-    // Count all password attempts, including successful ones, before doing the
-    // expensive password check. Parallel requests share the same locked budget.
-    public function reserveLoginAttempt(string $handle, string $peer): int
-    {
-        return $this->mutate(function (array &$state) use ($handle, $peer): int {
-            $retry = $this->retryAfter($state, $handle, $peer);
+        return $this->mutate(function (array &$state) use ($handle, $peer): ?int {
+            $sessionKey = self::digest($handle);
+            $now = $this->now();
+            if (($state['sessions'][$sessionKey]['expires_at'] ?? 0) <= $now) {
+                return null;
+            }
+            $peerKey = self::digest('peer:' . $peer);
+            $limit = $state['rate_limits'][$peerKey] ?? ['started_at' => $now, 'failures' => 0];
+            $retry = $this->retryAfter($state['sessions'][$sessionKey], $limit, $now);
             if ($retry > 0) {
                 return $retry;
             }
-            $this->incrementLoginAttempts($state, $handle, $peer);
+            if ($limit['started_at'] + self::LOGIN_WINDOW <= $now) {
+                $limit = ['started_at' => $now, 'failures' => 0];
+            }
+            ++$state['sessions'][$sessionKey]['failures'];
+            ++$limit['failures'];
+            $state['rate_limits'][$peerKey] = $limit;
             return 0;
         });
     }
 
     public function loginRetryAfter(string $handle, string $peer): int
     {
-        return $this->read(fn (array $state): int => $this->retryAfter($state, $handle, $peer));
+        return $this->read(fn (array $state): int => $this->retryAfter(
+            $state['sessions'][self::digest($handle)] ?? [],
+            $state['rate_limits'][self::digest('peer:' . $peer)] ?? [],
+            $this->now(),
+        ));
     }
 
-    private function incrementLoginAttempts(array &$state, string $handle, string $peer): void
+    private function retryAfter(array $session, array $limit, int $now): int
     {
-        $sessionKey = self::digest($handle);
-        if (isset($state['sessions'][$sessionKey])) {
-            ++$state['sessions'][$sessionKey]['failures'];
-        }
-        $peerKey = self::digest('peer:' . $peer);
-        $now = $this->now();
-        $limit = $state['rate_limits'][$peerKey] ?? ['started_at' => $now, 'failures' => 0];
-        if (($limit['started_at'] ?? 0) + self::LOGIN_WINDOW <= $now) {
-            $limit = ['started_at' => $now, 'failures' => 0];
-        }
-        ++$limit['failures'];
-        $state['rate_limits'][$peerKey] = $limit;
-    }
-
-    private function retryAfter(array $state, string $handle, string $peer): int
-    {
-        $now = $this->now();
-        $session = $state['sessions'][self::digest($handle)] ?? [];
-        $limit = $state['rate_limits'][self::digest('peer:' . $peer)] ?? [];
         $sessionUntil = ($session['failures'] ?? 0) >= self::LOGIN_LIMIT
             ? (int) ($session['expires_at'] ?? 0) : 0;
         $peerUntil = ($limit['failures'] ?? 0) >= self::LOGIN_LIMIT

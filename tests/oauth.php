@@ -8,6 +8,7 @@ use StaticMate\Problem;
 use Nyholm\Psr7\ServerRequest;
 
 require dirname(__DIR__) . '/vendor/autoload.php';
+require __DIR__ . '/security-worker.php';
 
 function oauthCheck(bool $condition, string $message): void
 {
@@ -111,7 +112,8 @@ try {
     oauthCheck($rotatedSession['handle'] !== $session['handle'] && $store->session($session['handle']) === null, 'Login rotates the session handle');
     oauthCheck($store->session($rotatedSession['handle'])['authenticated'] === true, 'Rotated session is authenticated');
     for ($attempt = 1; $attempt <= 5; ++$attempt) {
-        $store->recordLoginFailure($rotatedSession['handle'], '192.0.2.10');
+        oauthCheck($store->reserveLoginAttempt($rotatedSession['handle'], '192.0.2.10') === 0,
+            'Password attempts within the limit are reserved');
     }
     oauthCheck($store->loginRetryAfter($rotatedSession['handle'], '192.0.2.10') > 0, 'Repeated login failures are throttled');
     $now += 901;
@@ -135,6 +137,15 @@ try {
     $freshSession = $reservationStore->createSession($authorization, '192.0.2.70');
     oauthCheck($reservationStore->reserveLoginAttempt($freshSession['handle'], '192.0.2.70') === 0,
         'Password attempt budget resets after the throttle window');
+    oauthCheck($reservationStore->reserveLoginAttempt($reservedSession['handle'], '192.0.2.70') === null,
+        'Expired sessions cannot reserve an attempt');
+    $parallelPeer = '192.0.2.71';
+    $parallelSession = $reservationStore->createSession($authorization, $parallelPeer);
+    $outcomes = runSecurityWorkers('reserve', [$reservationRoot, $parallelSession['handle'], $parallelPeer, $reservationNow], 8);
+    oauthCheck(count(array_filter($outcomes, static fn ($retry): bool => $retry === 0)) === 5
+        && count(array_filter($outcomes, static fn ($retry): bool => $retry === 900)) === 3,
+        'Concurrent PHP processes share a five-attempt OAuth password budget');
+    echo "PASS atomic OAuth password reservations across processes\n";
 
     $limitNow = $now;
     $peerLimitRoot = "$tmp/peer-limit";

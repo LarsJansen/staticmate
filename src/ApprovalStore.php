@@ -59,6 +59,16 @@ final class ApprovalStore
 
     public function request(string $id): array
     {
+        $request = $this->readRequest($id);
+        if ($this->pendingExpired($request)) {
+            // A review read can expire a request while another worker starts publication.
+            return $this->locked(fn (): array => $this->expireRequest($this->readRequest($id)));
+        }
+        return $request;
+    }
+
+    private function readRequest(string $id): array
+    {
         $this->requireId($id);
         $path = "$this->root/$id/request.json";
         $json = is_file($path) ? @file_get_contents($path) : false;
@@ -74,7 +84,17 @@ final class ApprovalStore
             || !is_array($request['manifest'] ?? null) || !is_string($request['status'] ?? null)) {
             throw new Problem('Private approval request state is invalid.');
         }
-        if ($request['status'] === 'pending' && ($request['expires_at'] ?? 0) < ($this->clock)()) {
+        return $request;
+    }
+
+    private function pendingExpired(array $request): bool
+    {
+        return $request['status'] === 'pending' && ($request['expires_at'] ?? 0) < ($this->clock)();
+    }
+
+    private function expireRequest(array $request): array
+    {
+        if ($this->pendingExpired($request)) {
             $request['status'] = 'stale';
             $request['finished_at'] = ($this->clock)();
             $request['error'] = 'Publication request expired.';
@@ -85,23 +105,25 @@ final class ApprovalStore
 
     public function transition(string $id, string $expected, string $next, array $fields = []): array
     {
-        $request = $this->request($id);
-        if ($request['status'] !== $expected) {
-            throw new Problem('Publication request is no longer pending.');
-        }
-        $allowed = ['pending' => ['executing', 'stale'], 'executing' => ['published', 'failed', 'stale']];
-        if (!in_array($next, $allowed[$expected] ?? [], true)) {
-            throw new Problem('Invalid publication request transition.');
-        }
-        $request['status'] = $next;
-        foreach ($fields as $key => $value) {
-            $request[$key] = $value;
-        }
-        if (in_array($next, ['published', 'failed', 'stale'], true)) {
-            $request['finished_at'] = ($this->clock)();
-        }
-        $this->write($request);
-        return $request;
+        return $this->locked(function () use ($id, $expected, $next, $fields): array {
+            $request = $this->expireRequest($this->readRequest($id));
+            if ($request['status'] !== $expected) {
+                throw new Problem('Publication request is no longer pending.');
+            }
+            $allowed = ['pending' => ['executing', 'stale'], 'executing' => ['published', 'failed', 'stale']];
+            if (!in_array($next, $allowed[$expected] ?? [], true)) {
+                throw new Problem('Invalid publication request transition.');
+            }
+            $request['status'] = $next;
+            foreach ($fields as $key => $value) {
+                $request[$key] = $value;
+            }
+            if (in_array($next, ['published', 'failed', 'stale'], true)) {
+                $request['finished_at'] = ($this->clock)();
+            }
+            $this->write($request);
+            return $request;
+        });
     }
 
     public function blob(string $requestId, string $name): string
@@ -137,36 +159,31 @@ final class ApprovalStore
         }
     }
 
+    /** @return array{handle:string,csrf:string}|null */
     public function createSession(string $requestId, string $peer): ?array
     {
         $this->requireId($requestId);
         return $this->locked(function () use ($requestId, $peer): ?array {
             $now = ($this->clock)();
             $peerHash = hash('sha256', 'peer:' . $peer);
-            $sessionPaths = glob($this->root . '/session-*.json');
-            $ratePaths = glob($this->root . '/rate-*.json');
-            if ($sessionPaths === false || $ratePaths === false) {
-                throw new Problem('Cannot inspect private approval browser state.');
-            }
             $live = 0;
             $peerLive = 0;
-            foreach ($sessionPaths as $path) {
-                $name = basename($path, '.json');
-                $session = $this->readNamed($name);
-                if ($session === null || ($session['expires_at'] ?? 0) < $now) {
+            foreach (new \FilesystemIterator($this->root) as $file) {
+                if (preg_match('/\A((session|rate)-[a-f0-9]{64})\.json\z/', $file->getFilename(), $match) !== 1) {
+                    continue;
+                }
+                [, $name, $kind] = $match;
+                $record = $this->readNamed($name);
+                $expires = $kind === 'session' ? ($record['expires_at'] ?? 0) : ($record['started_at'] ?? 0) + self::SESSION_TTL;
+                if ($record === null || $expires < $now) {
                     $this->removeNamed($name);
                     continue;
                 }
-                ++$live;
-                if (($session['peer_hash'] ?? null) === $peerHash) {
-                    ++$peerLive;
-                }
-            }
-            foreach ($ratePaths as $path) {
-                $name = basename($path, '.json');
-                $rate = $this->readNamed($name);
-                if ($rate === null || ($rate['started_at'] ?? 0) + self::SESSION_TTL < $now) {
-                    $this->removeNamed($name);
+                if ($kind === 'session') {
+                    ++$live;
+                    if (($record['peer_hash'] ?? null) === $peerHash) {
+                        ++$peerLive;
+                    }
                 }
             }
             if ($live >= self::MAX_BROWSER_SESSIONS || $peerLive >= self::MAX_PEER_SESSIONS) {
@@ -191,7 +208,6 @@ final class ApprovalStore
         $session = $this->readNamed($name);
         if ($session === null || !is_string($session['request_id'] ?? null)
             || !is_string($session['csrf_hash'] ?? null) || ($session['expires_at'] ?? 0) < ($this->clock)()) {
-            $this->removeNamed($name);
             return null;
         }
         return $session;
@@ -199,53 +215,64 @@ final class ApprovalStore
 
     public function verifyCsrf(string $handle, string $csrf): bool
     {
+        return $this->sessionWithCsrf($handle, $csrf) !== null;
+    }
+
+    private function sessionWithCsrf(string $handle, string $csrf): ?array
+    {
         $session = $this->session($handle);
         return $session !== null && preg_match('/^[a-f0-9]{64}$/D', $csrf) === 1
-            && hash_equals($session['csrf_hash'], hash('sha256', $csrf));
+            && hash_equals($session['csrf_hash'], hash('sha256', $csrf)) ? $session : null;
     }
 
     public function consumeSession(string $handle, string $csrf): ?array
     {
         return $this->locked(function () use ($handle, $csrf): ?array {
-            if (!$this->verifyCsrf($handle, $csrf)) {
+            $session = $this->sessionWithCsrf($handle, $csrf);
+            if ($session === null) {
                 return null;
             }
-            $session = $this->session($handle);
-            $this->removeNamed('session-' . hash('sha256', $handle));
+            $path = $this->root . '/session-' . hash('sha256', $handle) . '.json';
+            if (!@unlink($path)) {
+                throw new Problem('Could not consume the private approval session.');
+            }
             return $session;
         });
     }
 
-    public function recordLoginFailure(string $handle, string $peer): void
+    public function reserveLoginAttempt(string $handle, string $peer): ?int
     {
-        $this->locked(fn () => $this->incrementFailure($handle, $peer));
-    }
-
-    public function loginRetryAfter(string $handle, string $peer): int
-    {
-        return $this->locked(fn (): int => $this->retryAfter($handle, $peer));
-    }
-
-    public function reserveLoginAttempt(string $handle, string $peer): int
-    {
-        return $this->locked(function () use ($handle, $peer): int {
-            $retry = $this->retryAfter($handle, $peer);
-            if ($retry > 0) {
-                return $retry;
+        return $this->locked(function () use ($handle, $peer): ?int {
+            $session = $this->session($handle);
+            if ($session === null) {
+                return null;
             }
-            $this->incrementFailure($handle, $peer);
+            $name = 'rate-' . hash('sha256', 'peer:' . $peer);
+            $rate = $this->readNamed($name);
+            $now = ($this->clock)();
+            if ($session['expires_at'] < $now) {
+                return null;
+            }
+            if ($rate === null || ($rate['started_at'] ?? 0) + self::SESSION_TTL < $now) {
+                $rate = ['started_at' => $now, 'failures' => 0];
+            }
+            $sessionUntil = ($session['failures'] ?? 0) >= self::LOGIN_LIMIT ? $session['expires_at'] : -1;
+            $peerUntil = ($rate['failures'] ?? 0) >= self::LOGIN_LIMIT ? $rate['started_at'] + self::SESSION_TTL : -1;
+            $until = max($sessionUntil, $peerUntil);
+            if ($until >= $now) {
+                return max(1, $until - $now);
+            }
+            ++$session['failures'];
+            $this->writeNamed('session-' . hash('sha256', $handle), $session);
+            ++$rate['failures'];
+            $this->writeNamed($name, $rate);
             return 0;
         });
     }
 
-    public function releaseSuccessfulLogin(string $handle, string $peer): void
+    public function releaseSuccessfulLogin(string $peer): void
     {
-        $this->locked(function () use ($handle, $peer): void {
-            $session = $this->session($handle);
-            if ($session !== null && ($session['failures'] ?? 0) > 0) {
-                --$session['failures'];
-                $this->writeNamed('session-' . hash('sha256', $handle), $session);
-            }
+        $this->locked(function () use ($peer): void {
             $name = 'rate-' . hash('sha256', 'peer:' . $peer);
             $rate = $this->readNamed($name);
             if ($rate !== null && ($rate['failures'] ?? 0) > 0) {
@@ -253,38 +280,6 @@ final class ApprovalStore
                 $this->writeNamed($name, $rate);
             }
         });
-    }
-
-    private function incrementFailure(string $handle, string $peer): void
-    {
-        $session = $this->session($handle);
-        if ($session !== null) {
-            ++$session['failures'];
-            $this->writeNamed('session-' . hash('sha256', $handle), $session);
-        }
-        $name = 'rate-' . hash('sha256', 'peer:' . $peer);
-        $rate = $this->readNamed($name);
-        $now = ($this->clock)();
-        if ($rate === null || ($rate['started_at'] ?? 0) + self::SESSION_TTL < $now) {
-            $rate = ['started_at' => $now, 'failures' => 0];
-        }
-        ++$rate['failures'];
-        $this->writeNamed($name, $rate);
-    }
-
-    private function retryAfter(string $handle, string $peer): int
-    {
-        $now = ($this->clock)();
-        $session = $this->session($handle);
-        $rate = $this->readNamed('rate-' . hash('sha256', 'peer:' . $peer));
-        $sessionBlocked = ($session['failures'] ?? 0) >= self::LOGIN_LIMIT;
-        $peerBlocked = ($rate['failures'] ?? 0) >= self::LOGIN_LIMIT
-            && ($rate['started_at'] ?? 0) + self::SESSION_TTL >= $now;
-        if (!$sessionBlocked && !$peerBlocked) {
-            return 0;
-        }
-        $until = $sessionBlocked ? ($session['expires_at'] ?? $now) : (($rate['started_at'] ?? $now) + self::SESSION_TTL);
-        return max(1, $until - $now);
     }
 
     private function locked(callable $action): mixed
@@ -322,7 +317,7 @@ final class ApprovalStore
     private function readNamed(string $name): ?array
     {
         $path = "$this->root/$name.json";
-        $json = is_file($path) ? @file_get_contents($path) : false;
+        $json = !is_link($path) && is_file($path) ? @file_get_contents($path) : false;
         if ($json === false) {
             return null;
         }
@@ -349,7 +344,7 @@ final class ApprovalStore
     private function removeNamed(string $name): void
     {
         $path = "$this->root/$name.json";
-        if (is_file($path)) {
+        if (is_link($path) || is_file($path)) {
             @unlink($path);
         }
     }

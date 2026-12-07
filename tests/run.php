@@ -61,6 +61,19 @@ function rmdir(string $directory): bool
     return \rmdir($directory);
 }
 
+function curl_setopt_array(\CurlHandle $handle, array $options): bool
+{
+    return ($GLOBALS['rejectImageCurlOptions'] ?? false) ? false : \curl_setopt_array($handle, $options);
+}
+
+function curl_exec(\CurlHandle $handle): string|bool
+{
+    if ($GLOBALS['rejectImageCurlOptions'] ?? false) {
+        throw new \LogicException('The downloader must stop before sending a request.');
+    }
+    return \curl_exec($handle);
+}
+
 function check(bool $value, string $message): void
 {
     if (!$value) {
@@ -108,6 +121,8 @@ if (!is_file(dirname(__DIR__) . '/src/App.php')) {
     exit(1);
 }
 require dirname(__DIR__) . '/vendor/autoload.php';
+require __DIR__ . '/security-worker.php';
+require __DIR__ . '/review-admission.php';
 
 $token = str_repeat('a', 64);
 $ownerPassword = 'correct horse battery staple';
@@ -138,16 +153,18 @@ foreach ([
                 static fn (): array => ['93.184.216.34'],
                 static fn () => ['status' => 200, 'headers' => ['content-type' => 'image/png'], 'body' => $imageFixture]);
         }
-        $app = new App([
+        $settings = [
             'site_root' => "$tmp/site", 'state_dir' => "$tmp/private",
             'site_url' => 'https://site.example.test', 'service_url' => $serviceUrl, 'service_path_prefix' => $mount,
             'mcp_token' => $token,
             'owner_password_hash' => $ownerPasswordHash,
             'max_replacements' => 12, 'max_publication_bytes' => 4096,
             'image_download_hosts' => ['files.example.test'],
-        ], imageDownloader: $testDownloader);
+        ];
+        $app = new App($settings, imageDownloader: $testDownloader);
 
         if ($name === 'broadsheet') {
+            checkReviewAdmission($app, "$tmp/private", $serviceUrl . $mount . '/review');
             $cleanupClock = 1000;
             mkdir("$tmp/cleanup-private");
             $cleanupStore = new ApprovalStore("$tmp/cleanup-private", static function () use (&$cleanupClock): int {
@@ -171,21 +188,40 @@ foreach ([
             check($cleanupStore->consumeSession($firstSession['handle'], $firstSession['csrf']) !== null
                 && $cleanupStore->consumeSession($firstSession['handle'], $firstSession['csrf']) === null,
                 'Approval session can be consumed exactly once');
-            check($cleanupStore->createSession($boundedApproval['id'], '192.0.2.1') !== null,
-                'Consuming a session frees capacity');
+            $replacementSession = $cleanupStore->createSession($boundedApproval['id'], '192.0.2.1');
+            check($replacementSession !== null, 'Consuming a session frees capacity');
             for ($i = 1; $i <= 108; ++$i) {
                 check($cleanupStore->createSession($boundedApproval['id'], "198.51.100.$i") !== null,
                     'Approval session admitted within global limit');
             }
             check($cleanupStore->createSession($boundedApproval['id'], '203.0.113.1') === null,
                 'Approval session creation has a global storage bound');
-            $cleanupStore->recordLoginFailure($firstSession['handle'], '192.0.2.1');
+            check($cleanupStore->reserveLoginAttempt($firstSession['handle'], '192.0.2.1') === null,
+                'A consumed approval session cannot reserve a password attempt');
+            check($cleanupStore->reserveLoginAttempt($replacementSession['handle'], '192.0.2.1') === 0,
+                'An active approval session reserves a password attempt');
             $cleanupClock += 901;
             $freshApproval = $cleanupStore->createRequest(['type' => 'publication'], []);
             check($cleanupStore->createSession($freshApproval['id'], '192.0.2.1') !== null
                 && count(glob("$tmp/cleanup-private/approvals/session-*.json")) === 1
                 && count(glob("$tmp/cleanup-private/approvals/rate-*.json")) === 0,
                 'Expired approval sessions and login rate state are pruned');
+
+            $writer = new ApprovalStore("$tmp/cleanup-private", static fn (): int => $freshApproval['expires_at']);
+            $reader = new ApprovalStore("$tmp/cleanup-private", static function () use ($writer, $freshApproval): int {
+                $writer->transition($freshApproval['id'], 'pending', 'executing');
+                return $freshApproval['expires_at'] + 1;
+            });
+            check($reader->request($freshApproval['id'])['status'] === 'executing',
+                'An expiry read cannot overwrite a concurrent executing transition');
+            echo "PASS approval session limits, expiry cleanup and transition race\n";
+
+            $parallelStore = new ApprovalStore("$tmp/cleanup-private");
+            $parallelRequest = $parallelStore->createRequest(['type' => 'publication'], []);
+            $parallelSession = $parallelStore->createSession($parallelRequest['id'], '192.0.2.2');
+            $outcomes = runSecurityWorkers('consume', ["$tmp/cleanup-private", $parallelSession], 4);
+            check(count(array_filter($outcomes)) === 1, 'Only one PHP process consumes the browser approval session');
+            echo "PASS atomic approval session consumption across processes\n";
         }
         $request = function ($method, $path, $auth = '', $body = '', $headers = []) use ($app, $serviceUrl) {
             return $app->handle(new ServerRequest($method, $serviceUrl . $path, $headers + [
@@ -519,6 +555,15 @@ foreach ([
             'Preparing a request never performs public recovery writes');
         $reviewPath = parse_url($pending['reviewUrl'], PHP_URL_PATH);
         $reviewResponse = $request('GET', $reviewPath);
+        if ($name === 'broadsheet') {
+            $limitedPeer = new ServerRequest('GET', $serviceUrl . $reviewPath, serverParams: ['REMOTE_ADDR' => '192.0.2.10']);
+            for ($i = 0; $i < 20; ++$i) {
+                check($app->handle($limitedPeer)->getStatusCode() === 200, 'Review page is available within the per-peer cap');
+            }
+            $limitedReview = $app->handle($limitedPeer);
+            check($limitedReview->getStatusCode() === 429 && $limitedReview->getHeaderLine('Retry-After') === '900'
+                && !$limitedReview->hasHeader('Set-Cookie'), 'At capacity, HTTP review returns a retry period and no session');
+        }
         preg_match('/name="csrf" value="([^"]+)"/', (string) $reviewResponse->getBody(), $csrfMatch);
         preg_match('/StaticMateApproval=([^;]+)/', $reviewResponse->getHeaderLine('Set-Cookie'), $cookieMatch);
         check($reviewResponse->getStatusCode() === 200 && isset($csrfMatch[1], $cookieMatch[1])
@@ -548,9 +593,18 @@ foreach ([
         check($request('POST', $reviewPath, '', http_build_query(array_replace($form, ['password' => 'wrong'])), $formHeaders)->getStatusCode() === 401
             && is_file("$tmp/private/pending.json") && file_get_contents("$tmp/site/$listing") === $before['content'],
             'Approval requires the owner password');
-        $approval = $request('POST', $reviewPath, '', http_build_query($form), $formHeaders);
-        check($approval->getStatusCode() === 200 && str_contains((string) $approval->getBody(), 'Published'),
-            'Owner browser POST executes the frozen publication');
+        if (PHP_OS_FAMILY === 'Windows') {
+            // Windows uses the fixture shims above for the Linux publication filesystem calls.
+            $approval = $request('POST', $reviewPath, '', http_build_query($form), $formHeaders);
+            check($approval->getStatusCode() === 200 && str_contains((string) $approval->getBody(), 'Published'),
+                'Owner browser POST executes the frozen publication');
+        } else {
+            $outcomes = runSecurityWorkers('approve', [$settings, $serviceUrl . $reviewPath, $formHeaders, $form], 2);
+            sort($outcomes);
+            check($outcomes === [200, 409] || $outcomes === [200, 400],
+                'Only one concurrent owner POST executes the frozen publication');
+            echo "PASS concurrent browser approval across processes ($name)\n";
+        }
         $published = ['publicationId' => $new['id'], 'paths' => [$article, $listing]];
         check($request('POST', $reviewPath, '', http_build_query($form), $formHeaders)->getStatusCode() === 409,
             'Consumed browser approval cannot be replayed');
@@ -965,11 +1019,14 @@ foreach ([
 }
 rejected(fn () => (new ImageDownloader(['files.example.test'], 1024,
     static fn (): array => ['93.184.216.34', '10.0.0.1'], $pinnedTransport))->download('https://files.example.test/image.png'), 'unsafe');
-foreach (['100.64.0.1', '198.18.0.1', '192.0.2.1', '169.254.169.254', '224.0.0.1', '::ffff:127.0.0.1', '2001:db8::1', 'ff02::1'] as $unsafeAddress) {
+foreach (['100.64.0.1', '198.18.0.1', '192.0.2.1', '192.88.99.1', '169.254.169.254', '224.0.0.1', '239.255.255.250',
+    '::ffff:127.0.0.1', '64:ff9b:1::1', '2001:db8::1', '2002::1', '3fff:fff::1', '5f00::1', 'fec0::1', 'ff02::1'] as $unsafeAddress) {
     rejected(fn () => (new ImageDownloader(['files.example.test'], 1024,
         static fn (): array => ['93.184.216.34', $unsafeAddress], $pinnedTransport))
         ->download('https://files.example.test/image.png'), 'unsafe');
 }
+rejected(fn () => (new ImageDownloader(['0x7f000001'], 1024, $publicResolver, $pinnedTransport))
+    ->download('https://0x7f000001/image.png'), 'allowed HTTPS host');
 check((new ImageDownloader(['files.example.test'], 1024,
     static fn (): array => ['2606:4700:4700::1111'], $pinnedTransport))
     ->download('https://files.example.test/image.png') === 'pinned:files.example.test:2606:4700:4700::1111',
@@ -980,6 +1037,16 @@ rejected(fn () => (new ImageDownloader(['files.example.test'], 1024, $publicReso
 rejected(fn () => (new ImageDownloader(['files.example.test'], 4, $publicResolver,
     static fn (): array => ['status' => 200, 'headers' => [], 'body' => '12345']))
     ->download('https://files.example.test/image.png'), 'bytes');
+if (extension_loaded('curl')) {
+    $GLOBALS['rejectImageCurlOptions'] = true;
+    try {
+        rejected(fn () => (new ImageDownloader(['files.example.test'], 1024, $publicResolver))
+            ->download('https://files.example.test/image.png'), 'configured safely');
+    } finally {
+        unset($GLOBALS['rejectImageCurlOptions']);
+    }
+    echo "PASS downloader stops when cURL cannot apply security options\n";
+}
 echo "PASS SSRF-resistant bounded image downloader\n";
 
 echo "$completed workflow checks passed.\n";

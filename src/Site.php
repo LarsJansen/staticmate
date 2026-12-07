@@ -660,11 +660,20 @@ REGEX;
             + (isset($request['error']) ? ['error' => $request['error']] : []);
     }
 
-    public function requestReview(string $requestId): array
+    public function requestReview(string $requestId, string $peer): array
     {
         $request = $this->approvals->request($requestId);
         $status = $request['status'] === 'executing' ? 'pending' : $request['status'];
         $manifest = $request['manifest'];
+        $review = ['status' => $status, 'publicationId' => $manifest['publicationId']];
+        if ($status !== 'pending') {
+            return $review;
+        }
+        $review['session'] = $this->approvals->createSession($requestId, $peer);
+        if ($review['session'] === null) {
+            return $review;
+        }
+
         $files = [];
         foreach ($manifest['files'] as $entry) {
             $file = $entry;
@@ -674,9 +683,9 @@ REGEX;
             }
             $files[] = $file;
         }
-        return ['requestId' => $requestId, 'type' => $manifest['type'], 'status' => $status,
+        return $review + ['requestId' => $requestId, 'type' => $manifest['type'],
             'digest' => $manifest['digest'], 'createdAt' => gmdate(DATE_ATOM, $request['created_at']),
-            'expiresAt' => gmdate(DATE_ATOM, $request['expires_at']), 'publicationId' => $manifest['publicationId'],
+            'expiresAt' => gmdate(DATE_ATOM, $request['expires_at']),
             'files' => $files, 'articleOperation' => $manifest['articleOperation'] ?? 'create',
             'articlePath' => $manifest['articlePath'] ?? null]
             + (isset($manifest['draftId']) ? ['draftId' => $manifest['draftId']] : []);

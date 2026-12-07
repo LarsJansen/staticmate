@@ -41,7 +41,8 @@ final class ImageDownloader
             throw new Problem('Invalid image download URL. Use an allowed HTTPS host.');
         }
         $host = strtolower($parts['host']);
-        if (!in_array($host, $this->allowedHosts, true) || filter_var($host, FILTER_VALIDATE_IP) !== false) {
+        if (!in_array($host, $this->allowedHosts, true)
+            || preg_match('/(?:\A|\.)(?:[0-9]+|0x[0-9a-f]+)\z/', $host) === 1) {
             throw new Problem('Invalid image download URL. Use an allowed HTTPS host.');
         }
         try {
@@ -104,11 +105,18 @@ final class ImageDownloader
         if (filter_var($address, FILTER_VALIDATE_IP, FILTER_FLAG_GLOBAL_RANGE) === false) {
             return false;
         }
-        // Global-range validation alone does not exclude multicast.
         $packed = inet_pton($address);
-        return $packed !== false && (strlen($packed) === 4
-            ? (ord($packed[0]) & 0xf0) !== 0xe0
-            : ord($packed[0]) !== 0xff);
+        if ($packed === false) {
+            return false;
+        }
+        if (strlen($packed) === 4) {
+            // Exclude multicast and the deprecated 6to4 relay block.
+            return (ord($packed[0]) & 0xf0) !== 0xe0 && !str_starts_with($packed, "\xc0\x58\x63");
+        }
+        // IANA allocates global unicast within 2000::/3. Exclude 6to4 and 3fff::/20 too.
+        return (ord($packed[0]) & 0xe0) === 0x20
+            && !str_starts_with($packed, "\x20\x02")
+            && !(str_starts_with($packed, "\x3f\xff") && (ord($packed[2]) & 0xf0) === 0);
     }
 
     private function curl(string $url, string $host, string $ip, int $maxBytes): array
@@ -123,7 +131,7 @@ final class ImageDownloader
         $body = '';
         $overflow = false;
         $pinned = str_contains($ip, ':') ? "[$ip]" : $ip;
-        curl_setopt_array($curl, [
+        $options = [
             CURLOPT_PROTOCOLS => CURLPROTO_HTTPS,
             CURLOPT_FOLLOWLOCATION => false,
             CURLOPT_MAXREDIRS => 0,
@@ -145,8 +153,11 @@ final class ImageDownloader
                 $body .= $chunk;
                 return strlen($chunk);
             },
-        ]);
+        ];
         try {
+            if (!curl_setopt_array($curl, $options)) {
+                throw new Problem('Image download could not be configured safely.');
+            }
             $ok = curl_exec($curl);
             $status = (int) curl_getinfo($curl, CURLINFO_RESPONSE_CODE);
             if ($overflow) {

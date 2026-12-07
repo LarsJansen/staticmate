@@ -252,6 +252,9 @@ final class OAuthServer
     {
         $peer = (string) ($request->getServerParams()['REMOTE_ADDR'] ?? 'unknown');
         $retry = $this->store->reserveLoginAttempt($handle, $peer);
+        if ($retry === null) {
+            return $this->browserError('Invalid or expired authorization session.', 400);
+        }
         if ($retry > 0) {
             return $this->html($this->loginPage($csrf, true), 429, null, ['Retry-After' => (string) $retry]);
         }
@@ -262,6 +265,9 @@ final class OAuthServer
                 $retry > 0 ? ['Retry-After' => (string) $retry] : []);
         }
         $rotated = $this->store->authenticateSession($handle);
+        if ($rotated === null) {
+            return $this->browserError('Invalid or expired authorization session.', 400);
+        }
         return $this->html($this->consentPage($session['authorization'], $rotated['csrf']), 200, $this->cookie($rotated['handle']));
     }
 
