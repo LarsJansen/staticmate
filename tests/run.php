@@ -266,7 +266,17 @@ foreach ([
         $init = $rpc('initialize', ['protocolVersion' => '2025-11-25', 'capabilities' => (object) [], 'clientInfo' => ['name' => 'test', 'version' => '1']]);
         check($init['protocolVersion'] === '2025-11-25', 'MCP version negotiation');
         $rpc('notifications/initialized', notification: true);
-        $toolDefinitions = array_column($rpc('tools/list')['tools'], null, 'name');
+        $toolListResponse = $request('POST', $mcpPath, $auth,
+            '{"jsonrpc":"2.0","id":7,"method":"tools/list","params":{}}', $session);
+        $toolListBody = (string) $toolListResponse->getBody();
+        $wire = json_decode($toolListBody, flags: JSON_THROW_ON_ERROR);
+        check($toolListResponse->getStatusCode() === 200 && ($wire->id ?? null) === 7
+            && is_array($wire->result->tools ?? null), 'MCP tool discovery returns the tool list');
+        foreach ($wire->result->tools as $definition) {
+            check(!property_exists($definition, '_meta') || is_object($definition->_meta),
+                "Tool $definition->name metadata must be a JSON object when present");
+        }
+        $toolDefinitions = array_column(json_decode($toolListBody, true, flags: JSON_THROW_ON_ERROR)['result']['tools'], null, 'name');
         $tools = array_column($toolDefinitions, 'description', 'name');
         check(count($tools) === 11 && isset($tools['edit_article']) && !isset($tools['configure_site'], $tools['publish'], $tools['rollback'])
             && str_contains($tools['request_publication'], 'browser'),
