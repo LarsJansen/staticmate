@@ -262,7 +262,7 @@ final class App
             $definition = new SecuredTool($name, $schema, $description, $annotations,
                 [['type' => 'oauth2', 'scopes' => $requiredScopes]], $meta);
         }
-        $definition ??= new Tool($name, null, $schema, $description, $annotations, meta: $meta);
+        $definition ??= new Tool($name, null, $schema, $description, $annotations, meta: $meta === [] ? null : $meta);
         $challenge = $requiredScopes === [] ? null : $this->scopeChallenge($requiredScopes);
         $builder->add($definition, new class ($action, $oauthScopes, $requiredScopes, $challenge) implements ToolHandlerInterface {
             public function __construct(
