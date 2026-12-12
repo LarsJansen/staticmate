@@ -265,6 +265,8 @@ foreach ([
         };
         $init = $rpc('initialize', ['protocolVersion' => '2025-11-25', 'capabilities' => (object) [], 'clientInfo' => ['name' => 'test', 'version' => '1']]);
         check($init['protocolVersion'] === '2025-11-25', 'MCP version negotiation');
+        check($init['serverInfo']['name'] === 'StaticMate' && $init['serverInfo']['version'] === '0.1.1',
+            'MCP reports the release version');
         $rpc('notifications/initialized', notification: true);
         $toolListResponse = $request('POST', $mcpPath, $auth,
             '{"jsonrpc":"2.0","id":7,"method":"tools/list","params":{}}', $session);

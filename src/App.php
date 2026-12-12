@@ -165,7 +165,7 @@ final class App
 
     private function mcp(ServerRequestInterface $request, ?array $oauthScopes): ResponseInterface
     {
-        $builder = Server::builder()->setServerInfo('StaticMate', '0.1.0');
+        $builder = Server::builder()->setServerInfo('StaticMate', '0.1.1');
         $string = ['type' => 'string'];
         $replacements = ['type' => 'array', 'maxItems' => $this->site->maxReplacements, 'items' => ['type' => 'object',
             'properties' => ['path' => $string, 'content' => $string, 'expectedSha256' => $string],
