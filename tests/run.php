@@ -265,6 +265,8 @@ foreach ([
         };
         $init = $rpc('initialize', ['protocolVersion' => '2025-11-25', 'capabilities' => (object) [], 'clientInfo' => ['name' => 'test', 'version' => '1']]);
         check($init['protocolVersion'] === '2025-11-25', 'MCP version negotiation');
+        check($init['serverInfo']['name'] === 'StaticMate' && $init['serverInfo']['version'] === '0.1.1',
+            'MCP reports the release version');
         $rpc('notifications/initialized', notification: true);
         $toolListResponse = $request('POST', $mcpPath, $auth,
             '{"jsonrpc":"2.0","id":7,"method":"tools/list","params":{}}', $session);
@@ -952,7 +954,8 @@ foreach ([
         rejected(fn () => new Site($largeSettings + ['max_file_bytes' => 0]), 'max_file_bytes');
         rejected(fn () => new Site($largeSettings + ['max_file_bytes' => 2097153]), 'max_file_bytes');
         rejected(fn () => new Site($largeSettings + ['max_approval_bytes' => 134217729]), 'max_approval_bytes');
-        $largeSite = new Site($largeSettings + ['max_file_bytes' => 400000]);
+        $largeApp = new App($largeSettings + ['max_file_bytes' => 400000] + $settings);
+        $largeSite = $largeApp->site;
         $largeBefore = $largeSite->readFile('search.json');
         $largeSite->configureSite(articleDirectory: '', editableFiles: ['search.json']);
         $largeDraft = $largeSite->createPreview('large.html', html: '<!doctype html><html><head><title>Large</title></head><body>Index</body></html>');
@@ -961,7 +964,24 @@ foreach ([
         ]]);
         check(count($largePublished['paths']) === 2 && file_get_contents("$tmp/large-site/search.json") === $largeReplacement,
             'Configurable per-file limit supports a large static search index');
-        echo "PASS directory-index, full HTML, same-host routing and publication limits\n";
+        $largeRollback = $largeSite->requestRollback($largePublished['publicationId']);
+        $largeReview = "$serviceUrl$mount/review/{$largeRollback['requestId']}";
+        $review = $largeApp->handle(new ServerRequest('GET', $largeReview));
+        $reviewBody = (string) $review->getBody();
+        check($review->getStatusCode() === 200 && strlen($reviewBody) < 50000
+            && str_contains($reviewBody, 'excerpt truncated; use the complete source link')
+            && str_contains($reviewBody, 'Open complete previous source')
+            && str_contains($reviewBody, 'Open complete proposed source'),
+            'Rollback review bounds inline excerpts for a large replacement and links both complete sources'
+            . ' (HTTP ' . $review->getStatusCode() . ', ' . strlen($reviewBody) . ' bytes)');
+        foreach (['before' => $largeReplacement, 'after' => $largeOriginal] as $side => $expected) {
+            $source = $largeApp->handle(new ServerRequest('GET', "$largeReview/text/0/$side"));
+            check($source->getStatusCode() === 200 && (string) $source->getBody() === $expected,
+                "Rollback review serves the exact $side snapshot");
+        }
+        check(file_get_contents("$tmp/large-site/search.json") === $largeReplacement,
+            'Reading the rollback review and its source links does not change public files');
+        echo "PASS directory-index, full HTML, same-host routing, publication limits and bounded rollback review\n";
     } finally {
         $items = new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($tmp, \FilesystemIterator::SKIP_DOTS), \RecursiveIteratorIterator::CHILD_FIRST);
         foreach ($items as $item) {

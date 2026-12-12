@@ -19,14 +19,24 @@ sudo apt update
 sudo apt install apache2 php8.3-cli php8.3-fpm php8.3-xml php8.3-mbstring php8.3-curl php8.3-gd composer git unzip
 sudo adduser --system --group --no-create-home staticmate
 sudo install -d -m 0755 -o "$(id -un)" -g "$(id -gn)" /opt/staticmate
-git clone https://github.com/LarsJansen/staticmate.git /opt/staticmate
+(
+  umask 022
+  git clone https://github.com/LarsJansen/staticmate.git /opt/staticmate
+  cd /opt/staticmate
+  composer install --no-dev --prefer-dist --no-interaction
+)
 cd /opt/staticmate
-composer install --no-dev --prefer-dist --no-interaction
 sudo install -d -m 0700 -o staticmate -g staticmate /srv/staticmate-state
 sudo install -m 0640 -o root -g staticmate config.example.json /opt/staticmate/config.json
 openssl rand -hex 32
 sudoedit /opt/staticmate/config.json
 ```
+
+Run Git and Composer as the checkout owner. The scoped `umask 022` lets
+the dedicated PHP-FPM account traverse dependency directories and read PHP
+source without write access. Keep the private state and configuration
+permissions shown above. Reapply the restricted entrypoint permissions after a
+checkout changes that file.
 
 Put the generated 64-character value in `mcp_token`. Keep `config.json`, `state_dir`, drafts, journals, and backups outside every document root and out of Git. The state directory and site root must be separate directories on the same filesystem.
 
@@ -75,6 +85,9 @@ sudo systemctl reload php8.3-fpm apache2
 ```
 
 The Apache example explicitly selects StaticMate's dedicated PHP-FPM socket, remains compatible with mod_php used elsewhere, denies PHP-like files in the static site, and returns 503 if FastCGI is unavailable. Do not remove those fail-closed guards: the entrypoint must never be served as source.
+
+Run the [deployment smoke test](#deployment-smoke-test) as the service account
+and through the FPM socket after the reload.
 
 An unauthenticated request to the MCP URL should return `401` and `WWW-Authenticate: Bearer`. The public static site should continue to work independently. Set `STATICMATE_CONFIG` in the PHP-FPM pool only if the private configuration is not `/opt/staticmate/config.json`.
 
@@ -264,6 +277,73 @@ This protects the directory entry against removal/replacement and blocks changes
 
 Verify that the public site still works without PHP-FPM, the MCP endpoint rejects unauthenticated requests, source/configuration/state are not served over HTTP, the worker cannot write its own source or other sites, and PHP/SSI/CGI execution is disabled throughout the static document tree. Test a new article, an existing edit, an incorrect password, a stale request and a rollback against a disposable site. Review proxy forwarding, TLS, request limits, resource limits and backups. Do not enable remote image downloads unless required; allow only necessary trusted hostnames and use egress restrictions where practical.
 
+### Deployment smoke test
+
+Run the test as the actual PHP-FPM worker account to catch unreadable
+Composer files and directories:
+
+```sh
+sudo -u staticmate php8.3 /opt/staticmate/bin/deployment-smoke.php
+```
+
+To check the running FPM pool and its effective configuration, run the same
+test over its private Unix socket. This example needs `cgi-fcgi` (the
+`libfcgi-bin` package on Debian and Ubuntu). Use the socket configured for
+your dedicated pool:
+
+```sh
+sudo timeout 30s env -i SCRIPT_FILENAME=/opt/staticmate/bin/deployment-smoke.php \
+  SCRIPT_NAME=/deployment-smoke.php REQUEST_METHOD=GET STATICMATE_LOCAL_SMOKE=1 \
+  /usr/bin/cgi-fcgi -bind -connect /run/php/staticmate.sock </dev/null
+```
+
+Both invocations should print `StaticMate Markdown preview smoke test passed.`
+The test loads CommonMark and creates a Markdown preview with a standard
+HTML template in a disposable site and state directory. The worker needs a
+writable, private PHP temporary directory outside the document roots. With
+`open_basedir` enabled, include that directory in the pool's allowed paths.
+The script lives outside the document
+root and uses no installation config, credentials, live drafts, public writes
+or approvals.
+
+Stop deployment validation if the CLI test fails, the socket response has a
+failure status, or the success message is missing. In scripts, check the
+socket response itself, since `cgi-fcgi` can exit successfully after
+receiving an HTTP error status. An HTTP `401` from the
+unauthenticated MCP endpoint checks routing and authentication. Use the smoke
+test to check rendering separately. If the test reports a Composer or CommonMark
+load failure, check dependency access under the worker account. Review the exact
+package and its parent directories before repairing their permissions. Keep
+unrelated application and site permissions in place.
+
 ## Upgrades and recovery
 
-Back up the site, config and private state together while publishing is stopped. Preserve ownership and permissions, review source and dependency changes, run tests, then install locked dependencies and verify the service. Never overwrite your real config with an example. Preserve the private journal and rollback data if a transaction is interrupted. Avoid external writes during publication; readers may observe intermediate states. See [SECURITY.md](SECURITY.md).
+1. Pause publishing and other export writes. Back up application code, the
+   active configuration, the site and private state together outside all web
+   roots. Create backups in a separate process with `umask 077`, a
+   `0700` backup directory and `0600` archive files. Preserve ownership,
+   modes and ACLs inside the archives so a restore preserves the service
+   account's access boundaries. Keep pending journals and publication
+   rollback records with private state.
+2. Review the changes and test on a disposable site. Fetch and check out the
+   reviewed release as the existing Git checkout owner. Keep the live
+   configuration and publishing policy. Avoid running Git or Composer with
+   `sudo` against a checkout owned by a different account.
+3. From the checkout, install the locked dependencies in a scoped subshell
+   as the deployer and audit the lock file.
+
+   ```sh
+   (umask 022; composer install --no-dev --prefer-dist --no-interaction)
+   composer audit --locked
+   ```
+
+4. Verify configuration and restore the restricted entrypoint mode if the
+   checkout replaced it. Run the smoke test as the service account. Validate
+   PHP-FPM and Apache configuration before reloading affected services.
+   After reload, run the private FPM socket smoke test, check that the
+   unauthenticated MCP URL returns `401`, and spot-check existing pages.
+
+If a publishing transaction was interrupted, retain its journal and rollback
+data for recovery. Use the saved state and ownership records when planning a
+restore, accounting for any newer approved publications. Readers can observe
+intermediate states during a multi-file publication. See [SECURITY.md](SECURITY.md).

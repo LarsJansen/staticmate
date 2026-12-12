@@ -6,7 +6,7 @@
         "php": "^8.3",
         "ext-dom": "*",
         "laminas/laminas-httphandlerrunner": "^2.14",
-        "league/commonmark": "^2.10.7",
+        "league/commonmark": "^2.10.12",
         "mcp/sdk": "~0.10.0",
         "nyholm/psr7": "^1.8.2"
     },
@@ -18,5 +18,5 @@
         "platform": {"php": "8.3.0"},
         "sort-packages": true
     },
-    "scripts": {"test": ["@php tests/run.php", "@php tests/oauth.php", "@php tests/osj.php", "@php tests/editing.php"]}
+    "scripts": {"test": ["@php tests/run.php", "@php tests/oauth.php", "@php tests/osj.php", "@php tests/editing.php", "@php bin/deployment-smoke.php"]}
 }

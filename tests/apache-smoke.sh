@@ -15,13 +15,24 @@ sudo install -m 0644 "$tls/cert.pem" "$apache_tls/cert.pem"
 sudo install -m 0600 "$tls/key.pem" "$apache_tls/key.pem"
 
 sudo adduser --system --group --no-create-home staticmate
-sudo install -d -m 0755 /opt/staticmate /srv/www/example
+sudo install -d -m 0755 -o "$(id -un)" -g "$(id -gn)" /opt/staticmate
+sudo install -d -m 0755 /srv/www/example
 sudo install -d -m 0700 -o staticmate -g staticmate /srv/staticmate-state
-sudo cp -R src public vendor bin /opt/staticmate/
+(
+  umask 022
+  cp -R src public bin composer.json composer.lock /opt/staticmate/
+  cd /opt/staticmate
+  composer install --no-dev --prefer-dist --no-interaction --no-plugins --no-scripts
+  cat > preview-template.html <<'HTML'
+<!doctype html><html><head><title>{{title}}</title></head>
+<body><main id="article">{{content}}</main></body></html>
+HTML
+)
 sudo chown root:staticmate /opt/staticmate/public/index.php
 sudo chmod 0640 /opt/staticmate/public/index.php
 sudo -u www-data test ! -r /opt/staticmate/public/index.php
 sudo -u staticmate test -r /opt/staticmate/public/index.php
+sudo -u staticmate test ! -w /opt/staticmate/vendor/league/commonmark
 sudo cp -R tests/fixtures/broadsheet/. /srv/www/example/
 printf '%s\n' '<?php echo "MOD_PHP_MUST_NOT_RUN";' | sudo tee /srv/www/example/execution-test.php >/dev/null
 sudo chgrp staticmate /srv/www/example /srv/www/example/articles
@@ -49,6 +60,24 @@ sudo a2enmod alias dir headers ssl proxy proxy_fcgi setenvif
 sudo a2ensite staticmate-test
 sudo apache2ctl configtest
 sudo systemctl restart php8.3-fpm apache2
+
+# Render in the same pool and under the same account as the web service.
+fpm_smoke() {
+  sudo env -i SCRIPT_FILENAME=/opt/staticmate/bin/deployment-smoke.php \
+    SCRIPT_NAME=/deployment-smoke.php REQUEST_METHOD=GET "STATICMATE_LOCAL_SMOKE=$1" \
+    /usr/bin/cgi-fcgi -bind -connect /run/php/staticmate.sock </dev/null |
+    tr -d '\r'
+}
+[[ $(fpm_smoke 0) == *'Status: 404'* ]]
+commonmark=/opt/staticmate/vendor/league/commonmark
+commonmark_mode=$(stat -c %a "$commonmark")
+sudo chmod 0700 "$commonmark"
+unreadable=$(fpm_smoke 1)
+sudo chmod "$commonmark_mode" "$commonmark"
+[[ $unreadable == *'Status: 500'* && $unreadable == *'failed during: load Composer and CommonMark.'* ]]
+fpm_smoke 1 | grep -Fx 'StaticMate Markdown preview smoke test passed.'
+sudo -u staticmate php /opt/staticmate/bin/deployment-smoke.php
+sudo test -z "$(sudo find /srv/staticmate-state -mindepth 1 -print -quit)"
 
 token=$(openssl rand -hex 32)
 owner_password='staticmate-oauth-smoke-owner'
@@ -78,10 +107,11 @@ for host in www.example.com mate.example.com; do
     edit_policy=(--add-editable articles/welcome.html)
   fi
   sudo -u staticmate env STATICMATE_CONFIG=/opt/staticmate/config.json php /opt/staticmate/bin/configure-site.php \
-    --article-directory '' --images-directory articles "${edit_policy[@]}" --apply >/dev/null
+    --article-directory '' --images-directory articles --template-file /opt/staticmate/preview-template.html "${edit_policy[@]}" --apply >/dev/null
 
   [[ $(web -o /dev/null -w '%{http_code}' "$endpoint/mcp") == 401 ]]
   [[ $(web -o /dev/null -w '%{http_code}' "$endpoint/config.json") == 404 ]]
+  [[ $(web -o /dev/null -w '%{http_code}' "$endpoint/deployment-smoke.php") == 404 ]]
   protected_path="/.well-known/oauth-protected-resource$prefix/mcp"
   metadata_path="/.well-known/oauth-authorization-server$prefix"
   web --fail "https://$host:$port$protected_path" | jq -e --arg resource "$endpoint/mcp" --arg issuer "$endpoint" \
@@ -100,10 +130,17 @@ for host in www.example.com mate.example.com; do
     | jq -e '.result.serverInfo.name == "StaticMate"' >/dev/null
   rpc '{"jsonrpc":"2.0","method":"notifications/initialized"}' >/dev/null
   tools=$(rpc '{"jsonrpc":"2.0","id":2,"method":"tools/list"}')
+  jq -e 'all(.result.tools[] | select(has("_meta")); ._meta | type == "object")' <<< "$tools" >/dev/null
   jq -e '[.result.tools[].name] as $names | ($names | length) == 11
     and ($names | index("configure_site") | not) and ($names | index("publish") | not) and ($names | index("rollback") | not)
     and ($names | index("request_publication")) and ($names | index("request_rollback")) and ($names | index("edit_article"))
     and (.result.tools[] | select(.name == "upload_image") | ._meta["openai/fileParams"] == ["file"])' <<< "$tools" >/dev/null
+  markdown_url=$(rpc '{"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"create_preview","arguments":{"articlePath":"markdown-example/index.html","title":"Example & preview","markdown":"**Markdown over MCP**"}}}' \
+    | jq -er '.result.structuredContent.previewUrl')
+  markdown_preview=$(web --fail "$markdown_url")
+  grep -F '<title>Example &amp; preview</title>' <<< "$markdown_preview" >/dev/null
+  grep -F '<main id="article"><p><strong>Markdown over MCP</strong></p>' <<< "$markdown_preview" >/dev/null
+  test ! -e /srv/www/example/markdown-example
   edit_draft=$(rpc '{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"edit_article","arguments":{"articlePath":"articles/welcome.html"}}}' | jq -ec '.result.structuredContent')
   edit_id=$(jq -er '.id' <<< "$edit_draft")
   edit_change=$(jq -cn --arg id "$edit_id" '{jsonrpc:"2.0",id:21,method:"tools/call",params:{name:"update_preview",arguments:{id:$id,patches:[{find:"<h1>Welcome</h1>",replace:"<h1>Updated welcome</h1>"}]}}}')
