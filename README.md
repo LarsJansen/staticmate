@@ -69,11 +69,11 @@ You'll also need HTTPS, a dedicated low-privilege PHP-FPM account and a local fi
 
 The basic setup is:
 
-1. Clone the repository outside every public document root and run `composer install --no-dev --prefer-dist --no-interaction`.
+1. Clone the repository outside every public document root as the deployment account. Run `(umask 022; composer install --no-dev --prefer-dist --no-interaction)` so PHP-FPM can read the dependencies.
 2. Copy [config.example.json](config.example.json) to a private `config.json`, configure your actual paths and HTTPS origins, and generate a random MCP token and a separate owner password hash. Don't commit your real configuration. Set `oauth` to `null` if you're only using bearer token authentication.
 3. Create the private state directory, configure a dedicated PHP-FPM pool and adapt the appropriate layout from [apache.example.conf](apache.example.conf). Only the intended entrypoint should be routed to PHP.
 4. Use `bin/configure-site.php` locally to establish and validate your site's publishing policy.
-5. Connect your MCP client and test the whole process, including unauthenticated request rejection, publication and rollback, on a disposable site before giving it write access to a real one.
+5. Run the [deployment smoke test](INSTALL.md#deployment-smoke-test), then test MCP authentication, independent approval, publication and rollback on a disposable site.
 
 I've put the detailed commands in [INSTALL.md](INSTALL.md), including a [production security hardening section](INSTALL.md#production-security-hardening). Please read that before installing it on a live server. The example configuration and permissions need to be adapted to your environment, not blindly copied.
 

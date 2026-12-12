@@ -25,7 +25,7 @@ jobs:
       - run: composer test
       - name: Test both HTTPS layouts on loopback
         run: |
-          sudo apt-get install -y apache2 libapache2-mod-php8.3 php8.3-fpm
+          sudo apt-get install -y apache2 libapache2-mod-php8.3 php8.3-fpm libfcgi-bin
           bash tests/apache-smoke.sh
   dependencies:
     runs-on: ubuntu-24.04

@@ -90,13 +90,15 @@ final class ApprovalServer
                 . '<button type="submit">' . self::escape($label) . '</button></form>';
         }
         $rows = '';
-        $secondaryCount = count(array_filter($review['files'], static fn (array $file): bool =>
-            $review['type'] === 'publication' && ($file['operation'] ?? null) === 'replace'));
+        $secondaryCount = $review['type'] === 'publication'
+            ? count(array_filter($review['files'], static fn (array $file): bool => $file['operation'] === 'updated'))
+            : 0;
         $secondaryOpen = false;
         foreach ($review['files'] as $index => $file) {
-            if ($secondaryCount > 0 && ($file['operation'] ?? null) === 'replace' && !$secondaryOpen) {
+            $updated = $file['operation'] === 'updated';
+            if ($secondaryCount > 0 && $updated && !$secondaryOpen) {
                 $rows .= '<details><summary>Additional site updates (' . $secondaryCount
-                    . ' files) — automatic links, archives and feeds</summary>';
+                    . ' files)</summary>';
                 $secondaryOpen = true;
             }
             $rows .= '<section><h2>' . self::escape($file['operation'] . ': ' . $file['path']) . '</h2>'
@@ -112,8 +114,7 @@ final class ApprovalServer
                 if ($file['before'] !== null && $file['after'] !== null && $file['before'] !== $file['after']) {
                     $rows .= $this->difference($file['before'], $file['after']);
                 }
-                $inlineLimit = ($review['type'] === 'publication' && ($file['operation'] ?? null) === 'replace')
-                    ? 2048 : 524288;
+                $inlineLimit = $updated ? 2048 : 524288;
                 $rows .= '<details><summary>View source excerpts</summary><h3>Before</h3><pre>' . self::escape($this->bounded($file['before'], $inlineLimit)) . '</pre>'
                     . ($file['before'] === null ? '' : '<p><a target="_blank" rel="noopener noreferrer" href="'
                         . self::escape($this->prefix . "/review/$requestId/text/$index/before")
