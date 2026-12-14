@@ -1037,21 +1037,6 @@ $pinnedTransport = static fn (string $url, string $host, string $ip, int $maxByt
 $downloader = new ImageDownloader(['files.example.test'], 1024, $publicResolver, $pinnedTransport);
 check($downloader->download('https://files.example.test/image.png') === 'pinned:files.example.test:93.184.216.34',
     'Downloader validates the hostname and passes one pinned public address to transport');
-foreach ([
-    'sediment://opaque-reference' => 'scheme_not_https',
-    '/mnt/data/image.png' => 'scheme_missing',
-    'https:/image.png' => 'hostname_missing',
-    'https://person:credential@files.example.test/image.png' => 'userinfo_present',
-    'https://files.example.test/image.png#pointer' => 'fragment_present',
-    'https://files.example.test:8443/image.png' => 'port_not_443',
-    'https://files.example.test:0443/image.png' => 'noncanonical_port',
-    'https://files%2eexample.test/image.png' => 'invalid_https_authority',
-    'https://assets.example.test/image.png' => 'hostname_not_allowlisted',
-] as $url => $reason) {
-    check($downloader->inspectUrl($url)['rejection'] === $reason, "URL admission diagnostic should report $reason");
-}
-check($downloader->inspectUrl('https://files.example.test/image.png?signature=temporary')['rejection'] === null,
-    'URL admission accepts the established exact host and a signed query');
 check($downloader->download('HTTPS://files.example.test?variant=small') === 'pinned:files.example.test:93.184.216.34',
     'Downloader accepts a query only after an exact validated HTTPS authority');
 foreach ([

@@ -252,13 +252,6 @@ final class App
             ['required' => ['file'], 'not' => ['required' => ['base64']]],
             ['required' => ['base64'], 'not' => ['required' => ['file']]],
         ]];
-        $now = time();
-        $diagnosticsUntil = $this->settings['image_upload_diagnostics_until'] ?? null;
-        if (is_int($diagnosticsUntil) && $diagnosticsUntil > $now && $diagnosticsUntil - $now <= 600
-            && $oauthScopes !== null && in_array($this->oauth->config->writeScope, $oauthScopes, true)) {
-            $builder->setSchemaValidator(new ImageUploadDiagnostics(
-                $file, $this->imageDownloader, $this->settings['state_dir'] . '/image-upload-diagnostic.log'));
-        }
         $this->tool($builder, 'upload_image', 'Stage a JPEG, PNG or WebP privately for an existing preview. Supply exactly one ChatGPT file object or bounded Base64 input.',
             ['id' => $string, 'file' => $file,
                 'base64' => ['type' => 'string', 'maxLength' => $this->maxBase64Chars],

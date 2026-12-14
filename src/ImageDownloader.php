@@ -28,44 +28,23 @@ final class ImageDownloader
         $this->transport = $transport === null ? $this->curl(...) : $transport(...);
     }
 
-    /**
-     * Explain the exact URL admission decision without DNS resolution or a fetch.
-     *
-     * @return array{host: ?string, rejection: ?string}
-     */
-    public function inspectUrl(string $url): array
-    {
-        $parts = parse_url($url);
-        if (!is_array($parts)) {
-            return ['host' => null, 'rejection' => 'url_parse_failed'];
-        }
-        $host = isset($parts['host']) ? strtolower($parts['host']) : null;
-        $raw = [];
-        $validAuthority = preg_match('~\Ahttps://([a-z0-9.-]+)(?::([0-9]{1,5}))?(?=[/?#]|\z)~iD', $url, $raw) === 1;
-        $rejection = match (true) {
-            !isset($parts['scheme']) => 'scheme_missing',
-            strtolower($parts['scheme']) !== 'https' => 'scheme_not_https',
-            $host === null => 'hostname_missing',
-            isset($parts['user']) || isset($parts['pass']) => 'userinfo_present',
-            isset($parts['fragment']) => 'fragment_present',
-            ($parts['port'] ?? 443) !== 443 => 'port_not_443',
-            !$validAuthority => 'invalid_https_authority',
-            isset($raw[2]) && $raw[2] !== '' && $raw[2] !== '443' => 'noncanonical_port',
-            strcasecmp($raw[1] ?? '', $host) !== 0 => 'authority_hostname_mismatch',
-            !in_array($host, $this->allowedHosts, true) => 'hostname_not_allowlisted',
-            preg_match('/(?:\A|\.)(?:[0-9]+|0x[0-9a-f]+)\z/', $host) === 1 => 'ambiguous_numeric_hostname',
-            default => null,
-        };
-        return ['host' => $host, 'rejection' => $rejection];
-    }
-
     public function download(string $url): string
     {
-        $decision = $this->inspectUrl($url);
-        if ($decision['rejection'] !== null) {
+        $parts = parse_url($url);
+        $raw = [];
+        $validAuthority = preg_match('~\Ahttps://([a-z0-9.-]+)(?::([0-9]{1,5}))?(?=[/?#]|\z)~iD', $url, $raw) === 1;
+        if (!is_array($parts) || strtolower((string) ($parts['scheme'] ?? '')) !== 'https'
+            || !is_string($parts['host'] ?? null) || !$validAuthority
+            || isset($parts['user']) || isset($parts['pass']) || isset($parts['fragment'])
+            || (($parts['port'] ?? 443) !== 443) || (isset($raw[2]) && $raw[2] !== '' && $raw[2] !== '443')
+            || strcasecmp($raw[1] ?? '', $parts['host']) !== 0) {
             throw new Problem('Invalid image download URL. Use an allowed HTTPS host.');
         }
-        $host = $decision['host'];
+        $host = strtolower($parts['host']);
+        if (!in_array($host, $this->allowedHosts, true)
+            || preg_match('/(?:\A|\.)(?:[0-9]+|0x[0-9a-f]+)\z/', $host) === 1) {
+            throw new Problem('Invalid image download URL. Use an allowed HTTPS host.');
+        }
         try {
             $addresses = ($this->resolver)($host);
         } catch (\Throwable) {

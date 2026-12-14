@@ -28,15 +28,6 @@ StaticMate exposes exactly eleven tools:
 
 `upload_image` accepts exactly one source: a ChatGPT file object in `file`, or bounded canonical Base64 in `base64`. The file object uses OpenAI's documented `_meta["openai/fileParams"]` descriptor and contains `download_url`, `file_id`, optional `mime_type`, and optional `file_name`. StaticMate treats all four values as untrusted; the opaque `file_id` is provenance only. Direct file transfer depends on client support. Uploaded images work in the tested MCP flow, but generated-image transfer and other clients still need client-specific verification.
 
-
-### Temporary file input diagnostics
-
-For an incident where the host supplies an unexpected attachment reference, an operator can set the optional image_upload_diagnostics_until field in private settings to a UNIX timestamp no more than 600 seconds ahead. Create the empty image-upload-diagnostic.log file in the private state directory with mode 0600 and ownership by the publisher worker. The engine writes at most 32,000 bytes and requires a regular single-link file. The diagnostics apply only to OAuth grants with both read and write scope and only to upload_image validation.
-
-The entry identifies the received JSON types, whether the file is an object, URL string or opaque reference, and the scheme and sanitized hostname when available. It reports either the MCP schema field and rule or the shared downloader's URL admission reason. A null rejection means URL admission passed. It gives no result about the later network transfer or image normalization. The diagnostic uses the ordinary validator and does not write request bodies, signed queries, tokens, file IDs, filenames, image contents or validation message text.
-
-Issue one private draft upload, inspect only this restricted file, then remove the temporary setting and delete the diagnostic file. It expires automatically if the setting is left in place. Keep the host allowlist and all download protections in force while diagnosing.
-
 ## Editing published articles
 
 Refresh the ChatGPT connector's tools after upgrading so it discovers `edit_article` and the extended `update_preview` schema. Reconnecting is necessary only if its discovery cache does not refresh. Existing OAuth grants and tokens are retained.
