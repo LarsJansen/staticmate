@@ -1,6 +1,7 @@
 <?php
 declare(strict_types=1);
 
+use StaticMate\App;
 use StaticMate\OAuthConfig;
 use StaticMate\OAuthStore;
 use StaticMate\OAuthServer;
@@ -527,6 +528,87 @@ try {
     ]);
     oauthCheck($escalation->getStatusCode() === 400 && json_decode((string) $escalation->getBody(), true)['error'] === 'invalid_grant',
         'Read-only refresh token cannot escalate to write scope');
+
+    if (PHP_OS_FAMILY !== 'Windows') {
+        $log = "$tmp/image-upload-diagnostic.log";
+        touch($log);
+        chmod($log, 0600);
+        $uploadGrant = $store->authorize($authorization);
+        $writer = $store->exchangeCode($uploadGrant['code'], $mounted->clientId, $mounted->redirectUris[0],
+            $mounted->resource, $verifier)['access_token'];
+        $readToken = $appReadTokens['access_token'];
+        $probeSettings = [
+            'site_root' => $siteRoot, 'state_dir' => $tmp, 'site_url' => 'https://site.example.test',
+            'service_url' => 'https://site.example.test', 'service_path_prefix' => '/_staticmate',
+            'mcp_token' => $staticToken, 'oauth' => $settings['oauth'],
+            'image_download_hosts' => ['files.example.test'],
+        ];
+        $probe = static function (App $probeApp, string $bearer, array $args, string $tool = 'upload_image') use ($mounted) {
+            return $probeApp->handle(new ServerRequest('POST', $mounted->resource, [
+                'Authorization' => 'Bearer ' . $bearer,
+                'Accept' => 'application/json, text/event-stream',
+                'Content-Type' => 'application/json',
+                'MCP-Protocol-Version' => '2025-11-25',
+            ], json_encode(['jsonrpc' => '2.0', 'id' => 8, 'method' => 'tools/call',
+                'params' => ['name' => $tool, 'arguments' => (object) $args]], JSON_THROW_ON_ERROR)));
+        };
+        $signed = 'https://delivery.example.test/private-path?signature=PRIVATE_SIGNATURE&token=PRIVATE_TOKEN';
+        $details = ['id' => 'private-preview-id', 'file' => ['download_url' => $signed,
+            'file_id' => 'private-file-id', 'file_name' => 'private-name.png', 'mime_type' => 'private-mime-hint']];
+        foreach ([[], ['image_upload_diagnostics_until' => time() - 1],
+            ['image_upload_diagnostics_until' => time() + 900]] as $inactive) {
+            $probe(new App($probeSettings + $inactive), $writer, $details);
+        }
+        $diagnosticApp = new App($probeSettings + ['image_upload_diagnostics_until' => time() + 300]);
+        foreach ([$readToken, $staticToken, 'invalid-bearer'] as $otherToken) {
+            $probe($diagnosticApp, $otherToken, $details);
+        }
+        $probe($diagnosticApp, $writer, [], 'inspect_site');
+        oauthCheck(file_get_contents($log) === '', 'Only the selected OAuth write tool in an active diagnostic window logs');
+        chmod($log, 0644);
+        $probe($diagnosticApp, $writer, $details);
+        oauthCheck(file_get_contents($log) === '', 'Diagnostic refuses a log readable by other users');
+        chmod($log, 0600);
+        $failedUpload = $probe($diagnosticApp, $writer, $details);
+        oauthCheck(str_contains((string) $failedUpload->getBody(), 'Invalid image download URL. Use an allowed HTTPS host.'),
+            'Diagnostic preserves the consumer-facing URL rejection');
+        $probe($diagnosticApp, $writer, ['id' => 'private-preview-id', 'file' => $signed]);
+        $probe($diagnosticApp, $writer, ['id' => 'private-preview-id', 'file' => 'sediment://private-opaque-reference']);
+        $probe($diagnosticApp, $writer, ['id' => 'private-preview-id', 'file' => ['file_id' => 'private-file-id',
+            'url' => 'http://person:private-userinfo@delivery.example.test/private-path?signature=PRIVATE_SIGNATURE']]);
+        $probe($diagnosticApp, $writer, ['id' => 'private-preview-id', 'file' => ['download_url' =>
+            'https://files.example.test/private-path#private-fragment', 'file_id' => 'private-file-id']]);
+        $probe($diagnosticApp, $writer, ['id' => 'private-preview-id', 'base64' => 'U0VDUkVUX0JZVEVT']);
+        $logText = file_get_contents($log);
+        $lines = array_map(static fn (string $line) => json_decode($line, true, flags: JSON_THROW_ON_ERROR),
+            explode("\n", trim($logText)));
+        oauthCheck(count($lines) === 6, 'A diagnostic entry is emitted once for each scope-authorized upload invocation');
+        oauthCheck($lines[0]['file_type'] === 'object' && $lines[0]['file_shape'] === 'attachment_object'
+            && $lines[0]['file_id_type'] === 'string' && $lines[0]['url_scheme'] === 'https'
+            && $lines[0]['url_hostname'] === 'delivery.example.test' && $lines[0]['rejection'] === 'hostname_not_allowlisted',
+            'Rejected attachment reports the exact URL admission reason');
+        oauthCheck($lines[1]['file_shape'] === 'url_string' && $lines[1]['rejection'] === 'mcp_argument_schema'
+            && in_array(['field' => '/file', 'rule' => 'type'], $lines[1]['schema_conditions'], true),
+            'String input is classified before SDK rejection');
+        oauthCheck($lines[2]['file_shape'] === 'opaque_reference_string' && $lines[2]['url_scheme'] === 'sediment'
+            && $lines[2]['url_hostname'] === null, 'Opaque reference cannot appear in hostname logs');
+        oauthCheck($lines[3]['candidate_field'] === 'url' && $lines[3]['download_url_type'] === 'missing'
+            && $lines[3]['url_scheme'] === 'http' && $lines[3]['url_hostname'] === 'delivery.example.test'
+            && $lines[3]['rejection'] === 'mcp_argument_schema', 'Unexpected URL field is diagnosed without accepting it');
+        oauthCheck($lines[4]['rejection'] === 'fragment_present' && $lines[5]['base64_type'] === 'string',
+            'Fragment and Base64 input are distinguishable');
+        foreach (['private-path', 'PRIVATE_SIGNATURE', 'PRIVATE_TOKEN', 'private-file-id', 'private-name.png',
+            'private-mime-hint', 'private-opaque-reference', 'private-userinfo', 'private-preview-id', 'private-fragment',
+            'U0VDUkVUX0JZVEVT', $writer] as $sensitive) {
+            oauthCheck(!str_contains($logText, $sensitive), 'Upload diagnostic disclosed data outside its safe fields');
+        }
+        file_put_contents($log, str_repeat('x', 32000));
+        $probe($diagnosticApp, $writer, $details);
+        oauthCheck(filesize($log) === 32000, 'Upload diagnostic log is bounded');
+        echo "PASS expiring OAuth upload diagnostics, exact rejection reasons, redaction and private log bounds\n";
+    } else {
+        echo "SKIP owner-only upload diagnostic log test on Windows\n";
+    }
 
     $staticConfigure = $mcp($staticToken, 'tools/call', ['name' => 'configure_site', 'arguments' => ['articleDirectory' => '']]);
     $staticConfigureJson = json_decode((string) $staticConfigure->getBody(), true, flags: JSON_THROW_ON_ERROR);
