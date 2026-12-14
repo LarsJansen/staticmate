@@ -182,7 +182,15 @@ final class App
         $html = $this->previewFragments($content, $previewUrl);
         foreach ($images as $image) {
             $asset = $assetPrefix . $image['imageId'];
-            $html = str_replace([$this->siteUrl . '/' . $image['path'], '/' . $image['path']], $asset, $html);
+            $relativePath = '/' . $image['path'];
+            if ($this->document === null) {
+                $html = str_replace([$this->siteUrl . $relativePath, $relativePath], $asset, $html);
+            } else {
+                // Keep references in visible copy and code samples verbatim.
+                $escaped = htmlspecialchars($asset, ENT_QUOTES, 'UTF-8');
+                $html = str_replace([' src="' . $this->siteUrl . $relativePath . '"', ' src="' . $relativePath . '"'],
+                    ' src="' . $escaped . '"', $html);
+            }
         }
         $html = preg_replace_callback(Site::HEAD_OPENING, fn ($m) => $m[0] . $base, $html, 1);
         $site = $this->siteUrl;
