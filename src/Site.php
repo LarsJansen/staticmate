@@ -31,7 +31,10 @@ REGEX;
     private readonly ApprovalStore $approvals;
     private readonly ?OsjPublishing $osj;
 
-    public function __construct(array $settings, private readonly string $reservedPath = '', ?ApprovalStore $approvals = null)
+    private readonly ?string $readGate;
+
+    public function __construct(array $settings, private readonly string $reservedPath = '', ?ApprovalStore $approvals = null,
+        private readonly ?ArticleDocument $document = null)
     {
         $count = $settings['max_replacements'] ?? 32;
         $fileBytes = $settings['max_file_bytes'] ?? self::DEFAULT_FILE_BYTES;
@@ -72,6 +75,14 @@ REGEX;
         $this->approvals = $approvals ?? new ApprovalStore($this->state, ttl: $ttl);
         if (!in_array($settings['site_profile'] ?? null, [null, 'osj'], true)) {
             throw new Problem('Unsupported optional site publishing profile.');
+        }
+        $this->readGate = $settings['publication_read_gate'] ?? null;
+        if ($document !== null && ($settings['site_profile'] ?? null) !== null) {
+            throw new Problem('Managed documents cannot be combined with a built-in profile.');
+        }
+        if ($this->readGate !== null
+            && (!preg_match('~^(?:[A-Za-z]:[/\\\\]|/)~', $this->readGate) || !is_file($this->readGate))) {
+            throw new Problem('Provision an absolute publication_read_gate file before starting.');
         }
         $this->osj = ($settings['site_profile'] ?? null) === 'osj'
             ? new OsjPublishing($this->root, (string) ($settings['site_url'] ?? ''),
@@ -187,7 +198,11 @@ REGEX;
             $config = $this->load('site') ?? throw new Problem('Configure the site before editing.');
             $this->requireArticle($articlePath, $config);
             $original = $this->current($articlePath) ?? throw new Problem('Article does not exist.');
-            ArticleEditing::validate($original);
+            if ($this->document !== null) {
+                $this->document->prepare($articlePath, $original, $original);
+            } else {
+                ArticleEditing::validate($original);
+            }
             $id = bin2hex(random_bytes(16));
             $draft = ['articlePath' => $articlePath, 'operation' => 'edit',
                 'originalSha256' => hash('sha256', $original),
@@ -234,7 +249,13 @@ REGEX;
             }
             $original = $draft['files'][0]['before'];
             $current = $draft['files'][0]['after'];
-            if ($markdown !== null || $title !== null) {
+            if ($this->document !== null) {
+                if ($html === null || $title !== null || $markdown !== null || $patches !== []
+                    || $metadata !== [] || $featuredImage !== null || $removeFeaturedImage) {
+                    throw new Problem('Supply only the complete managed document in html.');
+                }
+                $html = $this->document->prepare($draft['articlePath'], $html, $original);
+            } elseif ($markdown !== null || $title !== null) {
                 if ($markdown !== null && (strlen($markdown) > $this->maxFileBytes || !preg_match('//u', $markdown))) {
                     throw new Problem('Use bounded UTF-8 Markdown.');
                 }
@@ -274,9 +295,11 @@ REGEX;
                 }
             }
             $this->validateContent($draft['articlePath'], $html);
-            ArticleEditing::validate($html);
-            ArticleEditing::preserveIdentity($original, $html);
-            $html = $html === $original ? $html : ArticleEditing::modified($html);
+            if ($this->document === null) {
+                ArticleEditing::validate($html);
+                ArticleEditing::preserveIdentity($original, $html);
+                $html = $html === $original ? $html : ArticleEditing::modified($html);
+            }
             $this->checkLimits(0, strlen($original) + strlen($html));
             $draft['files'][0]['after'] = $html;
             $draft['nonce'] = bin2hex(random_bytes(16));
@@ -482,6 +505,9 @@ REGEX;
             if (!array_is_list($replacements)) {
                 throw new Problem('Supply explicit file replacements as a list.');
             }
+            if ($this->document !== null && $replacements !== []) {
+                throw new Problem('Managed articles do not accept manual file replacements.');
+            }
             $automaticNewPages = [];
             $automaticDeletedPages = [];
             $editing = ($draft['operation'] ?? 'create') === 'edit';
@@ -544,6 +570,25 @@ REGEX;
                 if (str_contains($draft['files'][0]['after'], '/' . $stagedImage['path'])
                     && !in_array($stagedImage['imageId'], $imageIds, true)) {
                     throw new Problem('Select every staged image referenced by the article in imageIds.');
+                }
+            }
+            if ($this->document !== null) {
+                $path = $draft['articlePath'];
+                $after = $this->document->imagePaths($path, $draft['files'][0]['after']);
+                $before = $editing ? $this->document->imagePaths($path, $draft['files'][0]['before']) : [];
+                $staged = array_column($files, 'path');
+                foreach ($after as $assetPath) {
+                    if (in_array($assetPath, $staged, true)) {
+                        continue;
+                    }
+                    if (!in_array($assetPath, $before, true)
+                        || !str_starts_with($assetPath, ($config['imagesDirectory'] ?? '') . '/')
+                        || $this->currentBinary($assetPath) === null) {
+                        throw new Problem('Use an image staged for this draft or retained from this article.');
+                    }
+                }
+                if (array_diff($staged, $after) !== []) {
+                    throw new Problem('Select only images used by the managed article.');
                 }
             }
             $files[] = $draft['files'][0] + ['kind' => 'text'];
@@ -612,6 +657,8 @@ REGEX;
                 'revision' => $revision, 'setup' => $draft['setup'], 'files' => $manifestFiles];
             if ($editing) {
                 $manifest['articleOperation'] = 'edit';
+            }
+            if ($editing || $this->document !== null) {
                 $manifest['articlePath'] = $draft['articlePath'];
             }
             $manifest['digest'] = hash('sha256', json_encode($manifest, JSON_THROW_ON_ERROR));
@@ -654,10 +701,23 @@ REGEX;
     {
         $request = $this->approvals->request($requestId);
         $status = $request['status'] === 'executing' ? 'pending' : $request['status'];
+        $verified = [];
+        if ($this->document !== null && $status === 'published' && isset($request['manifest']['articlePath'])) {
+            $path = $request['manifest']['articlePath'];
+            foreach ($request['manifest']['files'] as $file) {
+                if ($file['path'] !== $path) {
+                    continue;
+                }
+                $content = $this->current($path, allowMissingParents: true);
+                $verified = ['articlePath' => $path, 'articleSha256' => $file['afterHash'],
+                    'matchesCurrentArticle' => $content !== null && hash_equals($file['afterHash'], hash('sha256', $content))];
+                break;
+            }
+        }
         return ['requestId' => $requestId, 'type' => $request['manifest']['type'], 'status' => $status,
             'createdAt' => gmdate(DATE_ATOM, $request['created_at']), 'expiresAt' => gmdate(DATE_ATOM, $request['expires_at'])]
             + (isset($request['publicationId']) ? ['publicationId' => $request['publicationId']] : [])
-            + (isset($request['error']) ? ['error' => $request['error']] : []);
+            + (isset($request['error']) ? ['error' => $request['error']] : []) + $verified;
     }
 
     public function requestReview(string $requestId, string $peer): array
@@ -689,6 +749,32 @@ REGEX;
             'files' => $files, 'articleOperation' => $manifest['articleOperation'] ?? 'create',
             'articlePath' => $manifest['articlePath'] ?? null]
             + (isset($manifest['draftId']) ? ['draftId' => $manifest['draftId']] : []);
+    }
+
+    public function frozenArticle(string $requestId): array
+    {
+        if ($this->document === null) {
+            throw new Problem('No managed publication document is configured.');
+        }
+        $request = $this->approvals->request($requestId);
+        $manifest = $request['manifest'];
+        if (!in_array($request['status'], ['pending', 'executing'], true)
+            || $manifest['type'] !== 'publication' || !is_string($manifest['articlePath'] ?? null)) {
+            throw new Problem('Frozen article is no longer available.');
+        }
+        $images = [];
+        $content = null;
+        foreach ($manifest['files'] as $index => $file) {
+            if ($file['path'] === $manifest['articlePath']) {
+                $content = $this->requestText($requestId, $index, 'after');
+            } elseif ($file['kind'] === 'image') {
+                $images[] = $file;
+            }
+        }
+        if ($content === null) {
+            throw new Problem('Frozen article is missing.');
+        }
+        return ['path' => $manifest['articlePath'], 'content' => $content, 'images' => $images];
     }
 
     public function requestAsset(string $requestId, string $imageId): array
@@ -867,7 +953,12 @@ REGEX;
         if ($this->current($articlePath, allowMissingParents: true) !== null) {
             throw new Problem("The article already exists: $articlePath");
         }
-        if ($html === null) {
+        if ($this->document !== null) {
+            if ($html === null || $title !== null || $markdown !== null) {
+                throw new Problem('Supply only the complete managed document in html.');
+            }
+            $html = $this->document->prepare($articlePath, $html, null);
+        } elseif ($html === null) {
             if ($title === null || $markdown === null) {
                 throw new Problem('Supply either complete html or both title and markdown.');
             }
@@ -1221,7 +1312,8 @@ REGEX;
 
     private function setupHash(?array $config): string
     {
-        return hash('sha256', json_encode($config, JSON_THROW_ON_ERROR));
+        $setup = $this->document === null ? $config : [$config, $this->document->identity()];
+        return hash('sha256', json_encode($setup, JSON_THROW_ON_ERROR));
     }
 
     private function validateContent(string $path, string $content): void
@@ -1376,15 +1468,45 @@ REGEX;
         return str_replace('\\', '/', $absolute);
     }
 
+    public function recoverInterruptedPublication(): void
+    {
+        $this->locked(static fn () => [], recover: true);
+    }
+
+    /** @param resource $gate */
+    private function markReadGate($gate, string $marker): void
+    {
+        if (!rewind($gate) || !ftruncate($gate, 0) || fwrite($gate, $marker) !== strlen($marker) || !fsync($gate)) {
+            throw new Problem('Could not update the publication read gate.');
+        }
+    }
+
     private function locked(callable $action, bool $recover = false): array
     {
         $lock = @fopen($this->state . '/write.lock', 'c');
         if ($lock === false) {
             throw new Problem('Cannot open private state lock. Check directory permissions.');
         }
+        $gate = null;
+        $closed = false;
         try {
             if (!flock($lock, LOCK_EX)) {
                 throw new Problem('Could not acquire publication lock.');
+            }
+            if ($recover && $this->readGate !== null) {
+                clearstatcache(true, $this->readGate);
+                $expected = @lstat($this->readGate);
+                if ($expected === false || ($expected['mode'] & 0170000) !== 0100000 || $expected['nlink'] !== 1) {
+                    throw new Problem('Publication read gate is unsafe.');
+                }
+                $gate = @fopen($this->readGate, 'r+b');
+                $actual = $gate === false ? false : fstat($gate);
+                if ($actual === false || $actual['dev'] !== $expected['dev'] || $actual['ino'] !== $expected['ino']
+                    || $actual['nlink'] !== 1 || !flock($gate, LOCK_EX)) {
+                    throw new Problem('Could not lock the publication read gate.');
+                }
+                $this->markReadGate($gate, "pending\n");
+                $closed = true;
             }
             if ($this->load('pending') !== null) {
                 if (!$recover) {
@@ -1401,7 +1523,20 @@ REGEX;
             $this->pruneDrafts();
             return $action();
         } finally {
-            fclose($lock);
+            try {
+                if (is_resource($gate)) {
+                    try {
+                        clearstatcache(true, $this->state . '/pending.json');
+                        if ($closed && !file_exists($this->state . '/pending.json')) {
+                            $this->markReadGate($gate, "ready\n");
+                        }
+                    } finally {
+                        fclose($gate);
+                    }
+                }
+            } finally {
+                fclose($lock);
+            }
         }
     }
 
