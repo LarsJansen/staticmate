@@ -17,6 +17,7 @@ final class ApprovalServer
         private readonly ?string $ownerPasswordHash,
         private readonly string $serviceOrigin,
         private readonly string $prefix,
+        private readonly ?string $managedTarget = null,
     ) {
     }
 
@@ -130,7 +131,9 @@ final class ApprovalServer
         }
         $preview = '';
         if (isset($review['draftId'])) {
-            $previewPath = $this->prefix . '/preview/' . $review['draftId'];
+            $previewPath = $this->managedTarget === null
+                ? $this->prefix . '/preview/' . $review['draftId']
+                : $this->prefix . '/review/' . $requestId . '/article';
             $preview = '<h2>Review the finished article</h2><p><a href="' . self::escape($previewPath)
                 . '" target="_blank" rel="noopener noreferrer">Open sandboxed article preview</a></p>';
         }
@@ -138,6 +141,7 @@ final class ApprovalServer
             : (($review['articleOperation'] ?? 'create') === 'edit' ? 'update to existing article' : 'new article publication');
         $body = '<!doctype html><html><head><meta charset="utf-8"><title>Review StaticMate publication</title></head><body><main>'
             . '<h1>Review ' . self::escape($heading) . '</h1>'
+            . ($this->managedTarget === null ? '' : '<p>Publication target: ' . self::escape($this->managedTarget) . '</p>')
             . (isset($review['articlePath']) ? '<p>Existing article destination: ' . self::escape($review['articlePath']) . '</p>' : '')
             . '<p>Request: ' . self::escape($requestId)
             . '</p><p>Digest: ' . self::escape($review['digest']) . '</p><p>Expires: ' . self::escape($review['expiresAt'])

@@ -33,7 +33,7 @@ final class App
     private readonly int $maxBase64Chars;
 
     public function __construct(private readonly array $settings, ?ImageProcessor $imageProcessor = null,
-        ?ImageDownloader $imageDownloader = null)
+        ?ImageDownloader $imageDownloader = null, private readonly ?ArticleDocument $document = null)
     {
         $this->siteUrl = $this->origin($settings['site_url'] ?? '');
         $this->serviceUrl = $this->origin($settings['service_url'] ?? '');
@@ -60,9 +60,9 @@ final class App
             throw new Problem('approval_request_ttl must be from 60 to 86400 seconds.');
         }
         $approvalStore = new ApprovalStore($settings['state_dir'], ttl: $ttl);
-        $this->site = new Site($settings, $sameHost ? substr($this->prefix, 1) : '', $approvalStore);
+        $this->site = new Site($settings, $sameHost ? substr($this->prefix, 1) : '', $approvalStore, $document);
         $this->approval = new ApprovalServer($this->site, $approvalStore, $ownerPasswordHash,
-            $this->serviceUrl, $this->prefix);
+            $this->serviceUrl, $this->prefix, $document?->identity());
         $this->maxImageBytes = $settings['max_image_bytes'] ?? 5242880;
         $maxPixels = $settings['max_image_pixels'] ?? 24000000;
         $downloadHosts = $settings['image_download_hosts'] ?? [];
@@ -91,6 +91,20 @@ final class App
         $path = substr($path, strlen($this->prefix));
         $auth = $request->getHeaderLine('Authorization');
 
+        if ($this->document !== null && preg_match('~^/review/([a-f0-9]{32})/article$~D', $path, $review)) {
+            if ($request->getMethod() !== 'GET') {
+                return new Response(405, ['Allow' => 'GET']);
+            }
+            $headers = $this->privatePreviewHeaders();
+            try {
+                $frozen = $this->site->frozenArticle($review[1]);
+                $reviewUrl = $this->serviceUrl . $this->prefix . '/review/' . $review[1];
+                return $this->renderPreview($frozen['path'], $frozen['content'], $frozen['images'],
+                    "$reviewUrl/article", "$reviewUrl/asset/", $headers);
+            } catch (Problem) {
+                return new Response(404, $headers, 'Frozen preview unavailable.');
+            }
+        }
         if ($this->approval->handles($path)) {
             return $this->approval->handle($request, $path);
         }
@@ -130,8 +144,7 @@ final class App
             if ($request->getMethod() !== 'GET') {
                 return new Response(405, ['Allow' => 'GET']);
             }
-            $headers = ['Cache-Control' => 'private, no-store', 'X-Robots-Tag' => 'noindex, nofollow, noarchive',
-                'Referrer-Policy' => 'no-referrer', 'X-Content-Type-Options' => 'nosniff'];
+            $headers = $this->privatePreviewHeaders();
             try {
                 $draft = $this->site->preview($match[1]);
             } catch (Problem) {
@@ -146,26 +159,42 @@ final class App
                 return new Response(200, $headers + ['Content-Type' => 'text/plain; charset=utf-8'],
                     json_encode($review, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR));
             }
-            $url = $this->articleUrl($draft['articlePath']);
-            $base = '<base href="' . htmlspecialchars($url, ENT_QUOTES, 'UTF-8') . '">';
-            $html = $this->previewFragments($draft['files'][0]['after'], $this->serviceUrl . $this->prefix . '/preview/' . $match[1]);
-            foreach ($draft['images'] ?? [] as $image) {
-                $asset = $this->serviceUrl . $this->prefix . '/preview/' . $match[1] . '/asset/' . $image['imageId'];
-                $html = str_replace([$this->siteUrl . '/' . $image['path'], '/' . $image['path']], $asset, $html);
-            }
-            $html = preg_replace_callback(Site::HEAD_OPENING, fn ($m) => $m[0] . $base, $html, 1);
-            $site = $this->siteUrl;
-            $service = $this->serviceUrl;
-            $headers['Content-Security-Policy'] = "sandbox; default-src 'none'; base-uri $site; style-src $site 'unsafe-inline';"
-                . " img-src $site $service data:; font-src $site; media-src $site; form-action 'none'; frame-ancestors 'none'";
-            return new Response(200, $headers + ['Content-Type' => 'text/html; charset=utf-8'], $html);
+            $previewUrl = $this->serviceUrl . $this->prefix . '/preview/' . $match[1];
+            return $this->renderPreview($draft['articlePath'], $draft['files'][0]['after'], $draft['images'] ?? [],
+                $previewUrl, "$previewUrl/asset/", $headers);
         }
         return new Response(404, body: 'Not found.');
     }
 
+    private function privatePreviewHeaders(): array
+    {
+        return ['Cache-Control' => 'private, no-store', 'X-Robots-Tag' => 'noindex, nofollow, noarchive',
+            'Referrer-Policy' => 'no-referrer', 'X-Content-Type-Options' => 'nosniff'];
+    }
+
+    private function renderPreview(string $path, string $content, array $images, string $previewUrl,
+        string $assetPrefix, array $headers): ResponseInterface
+    {
+        $base = '<base href="' . htmlspecialchars($this->articleUrl($path), ENT_QUOTES, 'UTF-8') . '">';
+        if ($this->document !== null) {
+            $content = $this->document->render($path, $content);
+        }
+        $html = $this->previewFragments($content, $previewUrl);
+        foreach ($images as $image) {
+            $asset = $assetPrefix . $image['imageId'];
+            $html = str_replace([$this->siteUrl . '/' . $image['path'], '/' . $image['path']], $asset, $html);
+        }
+        $html = preg_replace_callback(Site::HEAD_OPENING, fn ($m) => $m[0] . $base, $html, 1);
+        $site = $this->siteUrl;
+        $service = $this->serviceUrl;
+        $headers['Content-Security-Policy'] = "sandbox; default-src 'none'; base-uri $site; style-src $site 'unsafe-inline';"
+            . " img-src $site $service data:; font-src $site; media-src $site; form-action 'none'; frame-ancestors 'none'";
+        return new Response(200, $headers + ['Content-Type' => 'text/html; charset=utf-8'], $html);
+    }
+
     private function mcp(ServerRequestInterface $request, ?array $oauthScopes): ResponseInterface
     {
-        $builder = Server::builder()->setServerInfo('StaticMate', '0.1.1');
+        $builder = Server::builder()->setServerInfo($this->document === null ? 'StaticMate' : 'StaticMate · ' . $this->document->identity(), '0.1.1');
         $string = ['type' => 'string'];
         $replacements = ['type' => 'array', 'maxItems' => $this->site->maxReplacements, 'items' => ['type' => 'object',
             'properties' => ['path' => $string, 'content' => $string, 'expectedSha256' => $string],
@@ -181,7 +210,7 @@ final class App
             ['required' => ['html'], 'not' => ['anyOf' => [['required' => ['title']], ['required' => ['markdown']]]]],
             ['required' => ['title', 'markdown'], 'not' => ['required' => ['html']]],
         ]];
-        $this->tool($builder, 'create_preview', ($this->site->osjPublishingEnabled()
+        $this->tool($builder, 'create_preview', $this->document?->instructions() ?? ($this->site->osjPublishingEnabled()
                 ? 'Create a NEW OSJ article; existing paths are rejected. Supply title AND markdown with NO html (recommended), OR standalone complete html with NO title/markdown. OSJ renders the theme and metadata automatically for Markdown. Use edit_article for a published article.'
                 : 'Stage a new article. Supply complete html or both title and markdown. An articlePath like new-article/index.html is supported.'),
             ['articlePath' => $string] + $draft, ['articlePath'], $this->createPreview(...), $formats, $oauthScopes, destructive: false);
@@ -203,7 +232,7 @@ final class App
                 'not' => ['anyOf' => [['required' => ['html']], ['required' => ['title']], ['required' => ['markdown']],
                     ['required' => ['featuredImage', 'removeFeaturedImage']]]]],
         ]];
-        $this->tool($builder, 'update_preview', 'Revise a private preview. Choose exactly ONE mode: standalone complete html (no title/markdown/targeted fields); title AND markdown (no html/targeted fields, deliberately replaces the entire entry-content); OR targeted patches/metadata/featuredImage/removeFeaturedImage (edit_article previews only). Each patch {find,replace} must match exactly once. metadata {title,description} updates SEO/social/schema fields. For an OSJ featured image, upload_image first, then featuredImage {imageId,alt}; removeFeaturedImage:true removes references, never public image files. Targeted fields may be combined except add/remove featured image. Preserve canonical URL, publication date, author and identifiers. Review the returned revision; pass all referenced staged imageIds to request_publication.',
+        $this->tool($builder, 'update_preview', $this->document?->instructions() ?? 'Revise a private preview. Choose exactly ONE mode: standalone complete html (no title/markdown/targeted fields); title AND markdown (no html/targeted fields, deliberately replaces the entire entry-content); OR targeted patches/metadata/featuredImage/removeFeaturedImage (edit_article previews only). Each patch {find,replace} must match exactly once. metadata {title,description} updates SEO/social/schema fields. For an OSJ featured image, upload_image first, then featuredImage {imageId,alt}; removeFeaturedImage:true removes references, never public image files. Targeted fields may be combined except add/remove featured image. Preserve canonical URL, publication date, author and identifiers. Review the returned revision; pass all referenced staged imageIds to request_publication.',
             ['id' => $string] + $draft + $editFields, ['id'], $this->updatePreview(...), $updateFormats, $oauthScopes, destructive: true);
         $file = ['type' => 'object', 'properties' => [
             'download_url' => ['type' => 'string', 'maxLength' => 4096],
@@ -235,7 +264,7 @@ final class App
         $this->tool($builder, 'request_rollback', 'Freeze the exact consequences of rolling back a publication for independent owner approval in a browser. This tool never changes public files.',
             ['publicationId' => $string], ['publicationId'], $this->requestRollback(...), oauthScopes: $oauthScopes);
         $this->tool($builder, 'get_request_status', 'Read pending, published, failed, or stale state for a publication or rollback request. This tool cannot approve or execute it.',
-            ['requestId' => $string], ['requestId'], $this->site->requestStatus(...), oauthScopes: $oauthScopes, readOnly: true);
+            ['requestId' => $string], ['requestId'], $this->requestStatus(...), oauthScopes: $oauthScopes, readOnly: true);
 
         $factory = new Psr17Factory();
         $transport = new StreamableHttpTransport($request, $factory, $factory, middleware: [
@@ -392,6 +421,15 @@ final class App
     private function requestPublication(string $id, string $revision, array $imageIds = [], array $replacements = []): array
     {
         return $this->reviewUrl($this->site->requestPublication($id, $revision, $imageIds, $replacements));
+    }
+
+    private function requestStatus(string $requestId): array
+    {
+        $status = $this->site->requestStatus($requestId);
+        if (isset($status['articlePath'])) {
+            $status['articleUrl'] = $this->articleUrl($status['articlePath']);
+        }
+        return $status;
     }
 
     private function requestRollback(string $publicationId): array
