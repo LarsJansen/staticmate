@@ -393,8 +393,10 @@ final class OsjPublishing
         $date = new \DateTimeImmutable($time[1]);
         $entry = html_entity_decode(strip_tags($title), ENT_QUOTES | ENT_HTML5, 'UTF-8');
         $summary = html_entity_decode($description, ENT_QUOTES | ENT_HTML5, 'UTF-8');
-        $bodyHtml = preg_match('~<div class="entry-content">([\s\S]*?)</div>\s*</article>~', $html, $match)
-            ? $match[1] : '<p>' . self::escape($summary) . '</p>';
+        $bodyHtml = ArticleEditing::content($html);
+        if (trim($bodyHtml) === '') {
+            throw new Problem('No full OSJ article content for RSS or search.');
+        }
         $bodyText = html_entity_decode(strip_tags($bodyHtml), ENT_QUOTES | ENT_HTML5, 'UTF-8');
         $new = [];
         $creations = [];

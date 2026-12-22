@@ -143,6 +143,24 @@ HTML;
         verify(file_get_contents("$site/$file") === $before[$file], "Rollback did not restore $file");
     }
 
+    // A nested block and a tag footer must not truncate RSS or pollute the search record.
+    $withFooter = str_replace('</div></article></main>',
+        '<div><p>Nested block</p></div><p>Unique final sentence</p></div>'
+        . '<footer>Footer only</footer></article></main>', $publishedHtml);
+    $full = $publisher->createPreview($path, html: $withFooter);
+    $request = $publisher->requestPublication($full['id'], $full['revision']);
+    $publisher->executeRequest($request['requestId']);
+    $index = json_decode(file_get_contents("$site/assets/data/osj-search-index-v1.json"), true, flags: JSON_THROW_ON_ERROR);
+    foreach (['RSS' => file_get_contents("$site/feed/index.xml"), 'search' => $index['articles'][0]['content']] as $name => $text) {
+        verify(str_contains($text, 'Nested block') && str_contains($text, 'Unique final sentence')
+            && !str_contains($text, 'Footer only'), "Wrong article body in $name");
+    }
+    $publisher->executeRequest($publisher->requestRollback($full['id'])['requestId']);
+    foreach ($editable as $file) {
+        verify(file_get_contents("$site/$file") === $before[$file], "Full HTML rollback did not restore $file");
+    }
+    echo "PASS complete RSS and search bodies with nested blocks and a tag footer\n";
+
     // Overflow must create real new pages, fix the old pagers and roll back all of it.
     $ten = [];
     for ($n = 1; $n <= 10; ++$n) {
