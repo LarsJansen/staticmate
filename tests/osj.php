@@ -22,6 +22,7 @@ namespace StaticMate {
 
 namespace {
 use StaticMate\Problem;
+use StaticMate\OsjPublishing;
 use StaticMate\Site;
 
 require dirname(__DIR__) . '/vendor/autoload.php';
@@ -143,6 +144,120 @@ HTML;
         verify(file_get_contents("$site/$file") === $before[$file], "Rollback did not restore $file");
     }
 
+    // A nested block and a tag footer must not truncate RSS or pollute the search record.
+    $withFooter = str_replace('</div></article></main>',
+        '<div><p>Nested block</p></div><p>Unique final sentence</p></div>'
+        . '<footer>Footer only</footer></article></main>', $publishedHtml);
+    $full = $publisher->createPreview($path, html: $withFooter);
+    $request = $publisher->requestPublication($full['id'], $full['revision']);
+    $publisher->executeRequest($request['requestId']);
+    $index = json_decode(file_get_contents("$site/assets/data/osj-search-index-v1.json"), true, flags: JSON_THROW_ON_ERROR);
+    foreach (['RSS' => file_get_contents("$site/feed/index.xml"), 'search' => $index['articles'][0]['content']] as $name => $text) {
+        verify(str_contains($text, 'Nested block') && str_contains($text, 'Unique final sentence')
+            && !str_contains($text, 'Footer only'), "Wrong article body in $name");
+    }
+    $publisher->executeRequest($publisher->requestRollback($full['id'])['requestId']);
+    foreach ($editable as $file) {
+        verify(file_get_contents("$site/$file") === $before[$file], "Full HTML rollback did not restore $file");
+    }
+    echo "PASS complete RSS and search bodies with nested blocks and a tag footer\n";
+
+    // Existing sites keep their original policy until the owner configures a tag template.
+    $tagTemplate = file_get_contents(dirname(__DIR__) . '/examples/tag-archive.html');
+    $tagMap = 'wp-sitemap-taxonomies-post_tag-1.xml';
+    $oldMap = '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+        . '<url><loc>https://oldstackjournal.com/tag/php/</loc></url></urlset>';
+    put($site, 'templates/tag.html', $tagTemplate);
+    put($site, $tagMap, $oldMap);
+    put($site, 'tag/php/index.html', $listing);
+    $tagIndex = 'tag/php-tools/index.html';
+    $tagLink = '<a href="/tag/php-tools/" rel="tag">PHP &amp; Tools</a>';
+    $tagged = str_replace(['hentry category-build-diary', '</article></main>'],
+        ['hentry category-build-diary tag-php tag-php-tools tag-3d-web',
+            '<footer><div class="post-tags"><a href="/tag/php/" rel="tag">PHP</a>' . $tagLink
+            . '<a href="https://oldstackjournal.com/tag/3d-web/" rel="tag">3D Web</a></div></footer></article></main>'],
+        $publishedHtml);
+    $deny = static function (callable $attempt, string $expected): void {
+        try { $attempt(); } catch (Problem $e) {
+            verify(str_contains($e->getMessage(), $expected), $e->getMessage());
+            return;
+        }
+        throw new RuntimeException("Expected rejection for $expected");
+    };
+    $unchanged = $publisher->createPreview($path, html: $tagged);
+    $oldPolicy = $publisher->requestPublication($unchanged['id'], $unchanged['revision']);
+    verify(!array_intersect([$tagIndex, $tagMap, 'tag/php/index.html'], $oldPolicy['paths']), 'Tag management enabled by default');
+    $generic = $settings;
+    unset($generic['site_profile']);
+    $deny(fn () => new Site($generic + ['osj_tag_template' => 'templates/tag.html']), 'OSJ profile');
+    $deny(fn () => new Site($generic + ['osj_manage_pagination' => true]), 'OSJ profile');
+    $deny(fn () => new Site($settings + ['osj_tag_template' => '../tag.html']), 'site-relative');
+    $deny(fn () => new Site($settings + ['osj_manage_pagination' => 'false']), 'requires a boolean');
+    $tags = new Site($settings + ['osj_manage_pagination' => true, 'osj_tag_template' => 'templates/tag.html']);
+    $draftTags = $tags->createPreview($path, html: $tagged);
+    $deny(fn () => $tags->requestPublication($draftTags['id'], $draftTags['revision']), 'unconfigured replacement path: ' . $tagMap);
+    $tags->configureSite(editableFiles: [...$editable, $tagMap]);
+    $policy = $tags->siteConfiguration();
+    $draftTags = $tags->createPreview($path, html: $tagged);
+    $submit = fn () => $tags->requestPublication($draftTags['id'], $draftTags['revision']);
+    $noLink = $tags->createPreview($path, html: str_replace($tagLink, '', $tagged));
+    $deny(fn () => $tags->requestPublication($noLink['id'], $noLink['revision']), 'matching footer link');
+    $deny(fn () => $tags->requestPublication($draftTags['id'], $draftTags['revision'],
+        replacements: [['path' => $tagIndex, 'content' => 'custom']]), 'omit manual replacements');
+    put($site, 'templates/tag.html', $listing);
+    $deny($submit, 'Tag template');
+    put($site, 'templates/tag.html', $tagTemplate);
+    $conflict = $submit();
+    mkdir("$site/tag/php-tools");
+    $deny(fn () => $tags->executeRequest($conflict['requestId']), 'stale');
+    $deny($submit, 'occupied');
+    rmdir("$site/tag/php-tools");
+    $staleMap = $submit();
+    put($site, $tagMap, str_replace('/tag/php/', '/tag/php-tools/', $oldMap));
+    $deny(fn () => $tags->executeRequest($staleMap['requestId']), 'stale');
+    $deny($submit, 'Sitemap already contains');
+    put($site, $tagMap, $oldMap);
+    $proposal = $submit();
+    verify($proposal['status'] === 'pending' && !array_diff([$tagIndex, 'tag/3d-web/index.html', $tagMap,
+        'tag/php/index.html'], $proposal['paths']) && !file_exists("$site/tag/php-tools")
+        && file_get_contents("$site/$tagMap") === $oldMap, 'New tag files omitted or written before approval');
+    $tags->executeRequest($proposal['requestId']);
+    $publishedMap = file_get_contents("$site/$tagMap");
+    foreach ([$tagIndex => 'PHP &amp; Tools', 'tag/3d-web/index.html' => '3D Web'] as $file => $label) {
+        $archive = file_get_contents("$site/$file");
+        $canonical = 'https://oldstackjournal.com/' . dirname($file) . '/';
+        verify(substr_count($publishedMap, "<loc>$canonical</loc>") === 1 && str_contains($archive, "<h1>$label</h1>")
+            && substr_count($archive, 'rel="canonical" href="' . $canonical . '"') === 1
+            && substr_count($archive, '/build-diary/osj-publishing-fixture/') === 1, "Invalid tag archive $file");
+    }
+    // An existing tag is maintained without adding its index to the site policy.
+    $again = $tags->createPreview('build-diary/another-entry/index.html',
+        html: str_replace('osj-publishing-fixture/', 'another-entry/', $tagged));
+    $repeat = $tags->requestPublication($again['id'], $again['revision']);
+    verify(in_array($tagIndex, $repeat['paths'], true) && !in_array($tagMap, $repeat['paths'], true),
+        'Repeat tag created a second sitemap entry');
+    $tags->executeRequest($repeat['requestId']);
+    verify(substr_count(file_get_contents("$site/$tagIndex"), 'class="timeline-item') === 2, 'Missing repeat card');
+    $tags->executeRequest($tags->requestRollback($again['id'])['requestId']);
+    $retag = $tags->editArticle($path);
+    $retag = $tags->updatePreview($retag['id'], patches: [
+        ['find' => 'tag-php-tools', 'replace' => 'tag-web-tools'],
+        ['find' => $tagLink, 'replace' => '<a href="/tag/web-tools/" rel="tag">Web Tools</a>'],
+    ]);
+    $move = $tags->requestPublication($retag['id'], $retag['revision']);
+    verify(!array_diff([$tagIndex, 'tag/web-tools/index.html', $tagMap], $move['paths']), 'Retagging missed archives');
+    $tags->executeRequest($move['requestId']);
+    verify(!str_contains(file_get_contents("$site/$tagIndex"), 'osj-publishing-fixture/')
+        && str_contains(file_get_contents("$site/tag/web-tools/index.html"), 'osj-publishing-fixture/'), 'Retagging failed');
+    $tags->executeRequest($tags->requestRollback($retag['id'])['requestId']);
+    verify(!is_dir("$site/tag/web-tools") && file_get_contents("$site/$tagMap") === $publishedMap, 'Retag rollback failed');
+    $tags->executeRequest($tags->requestRollback($draftTags['id'])['requestId']);
+    verify(!is_dir("$site/tag/php-tools") && !is_dir("$site/tag/3d-web")
+        && file_get_contents("$site/tag/php/index.html") === $listing && file_get_contents("$site/$tagMap") === $oldMap
+        && $tags->siteConfiguration() === $policy, 'Archive rollback or policy changed');
+    $publisher->configureSite(editableFiles: $editable);
+    echo "PASS optional tag template, sitemap, conflicts, approval, retagging and rollback\n";
+
     // Overflow must create real new pages, fix the old pagers and roll back all of it.
     $ten = [];
     for ($n = 1; $n <= 10; ++$n) {
@@ -152,7 +267,10 @@ HTML;
         . '<body class="home blog"><div class="timeline-list">' . implode("\n", $ten) . '</div>'
         . '<nav class="pagination latest-posts-pagination" aria-label="Latest posts pagination">'
         . '<span aria-current="page" class="page-numbers current">1</span></nav></body></html>';
-    $category = '<!doctype html><html><head><title>Build Diary &#8211; Old Stack Journal</title></head>'
+    $category = '<!doctype html><html><head><title>Build Diary &#8211; Old Stack Journal</title>'
+        . '<link rel="canonical" href="https://oldstackjournal.com/build-diary/" />'
+        . '<meta property="og:url" content="https://oldstackjournal.com/build-diary/">'
+        . '<meta name="twitter:title" content="Build Diary"></head>'
         . '<body class="archive category-build-diary"><div class="timeline-list">' . implode("\n", $ten) . '</div>'
         . '<nav class="navigation pagination" aria-label="Posts pagination"><h2 class="screen-reader-text">Posts pagination</h2>'
         . '<div class="nav-links"><span aria-current="page" class="page-numbers current">1</span></div></nav></body></html>';
@@ -173,6 +291,47 @@ HTML;
     verify(str_contains(file_get_contents("$site/page/2/index.html"), 'Page 2')
         && str_contains(file_get_contents("$site/build-diary/page/2/index.html"), 'paged-2'),
         'Generated pages do not have appropriate page metadata');
+    $categoryPage = file_get_contents("$site/build-diary/page/2/index.html");
+    verify(substr_count($categoryPage, 'rel="canonical"') === 1
+        && str_contains($categoryPage, 'rel="canonical" href="https://oldstackjournal.com/build-diary/page/2/"')
+        && str_contains($categoryPage, 'property="og:url" content="https://oldstackjournal.com/build-diary/page/2/"')
+        && str_contains($categoryPage, 'name="twitter:title" content="Build Diary &#8211; Page 2'),
+        'Copied page kept the first page metadata');
+    // The next publication needs to update the pages created by the previous one.
+    verify(OsjPublishing::paginationAllowed('page/2/index.html', ['index.html']), 'Home pagination denied');
+    verify(OsjPublishing::paginationAllowed('tag/3d/page/30/index.html', ['tag/3d/index.html']), 'Last tag page denied');
+    foreach (['tag/other/page/2/index.html', 'tag/3d/index.html', 'tag/3d/page/1/index.html',
+        'tag/3d/page/31/index.html', 'tag/3d/page/02/index.html', 'tag/3d/page/2/other.html'] as $invalid) {
+        verify(!OsjPublishing::paginationAllowed($invalid, ['index.html', 'tag/3d/index.html']), "Unexpected permission for $invalid");
+    }
+    $pageTwo = file_get_contents("$site/build-diary/page/2/index.html");
+    $laterPath = 'build-diary/later-entry/index.html';
+    $later = $publisher->createPreview($laterPath, 'Later entry', 'Keep every older article.');
+    try {
+        $publisher->requestPublication($later['id'], $later['revision']);
+        throw new RuntimeException('An existing page must still require explicit permission by default.');
+    } catch (Problem $e) {
+        verify(str_contains($e->getMessage(), 'unconfigured replacement path: page/2/index.html'), $e->getMessage());
+    }
+    $managed = new Site($settings + ['osj_manage_pagination' => true]);
+    try {
+        $managed->requestPublication($later['id'], $later['revision']);
+        throw new RuntimeException('Stale setup accepted after archive policy changed');
+    } catch (Problem $e) {
+        verify(str_contains($e->getMessage(), 'setup changed'), $e->getMessage());
+    }
+    $later = $managed->createPreview($laterPath, 'Later entry', 'Keep every older article.');
+    $laterRequest = $managed->requestPublication($later['id'], $later['revision']);
+    verify(in_array('page/2/index.html', $laterRequest['paths'], true)
+        && in_array('build-diary/page/2/index.html', $laterRequest['paths'], true)
+        && file_get_contents("$site/build-diary/page/2/index.html") === $pageTwo, 'Page two changed before review');
+    $managed->executeRequest($laterRequest['requestId']);
+    $laterPage = file_get_contents("$site/build-diary/page/2/index.html");
+    verify(substr_count($laterPage, 'href="/older-9/"') === 1 && substr_count($laterPage, 'href="/older-10/"') === 1,
+        'Existing archive page lost or duplicated a card');
+    $managed->executeRequest($managed->requestRollback($later['id'])['requestId']);
+    verify(file_get_contents("$site/build-diary/page/2/index.html") === $pageTwo, 'Page two rollback failed');
+    echo "PASS repeat publication across paginated archives and rollback\n";
     $undoOverflow = $publisher->requestRollback($second['id']);
     $publisher->executeRequest($undoOverflow['requestId']);
     verify(!is_file("$site/page/2/index.html") && !is_file("$site/build-diary/page/2/index.html"),

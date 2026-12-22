@@ -59,7 +59,7 @@ If I need to undo a publication, `request_rollback` prepares a separate review o
 - Require independent browser approval for every publication and rollback.
 - Track revisions, verify file hashes and recover from interrupted publishing operations.
 
-There's also an optional OSJ publishing adapter that understands my site's article templates and archive conventions. It's disabled by default. It's included because it's a useful example of how StaticMate can be adapted to a real website, not because I expect everyone to use my site's structure.
+There's also an [optional OSJ publishing adapter](docs/MCP.md#optional-tag-archives) that understands my site's article templates and archive conventions. It's disabled by default. It's included because it's a useful example of how StaticMate can be adapted to a real website, not because I expect everyone to use my site's structure.
 
 ## Getting it running
 

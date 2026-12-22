@@ -62,7 +62,9 @@ try {
         if (!$parentWritable($root, $path)) {
             $unwritable[] = $path;
         }
-        if (!in_array($path, $site['editableFiles'] ?? [], true)) {
+        if (!in_array($path, $site['editableFiles'] ?? [], true)
+            && !(($settings['osj_manage_pagination'] ?? false) === true
+                && OsjPublishing::paginationAllowed($path, $site['editableFiles'] ?? []))) {
             $missing[] = $path;
         }
         $before = @file_get_contents("$root/$path");
@@ -76,6 +78,9 @@ try {
         $approval += strlen($before) + strlen($replacement['content']);
     }
     foreach ($plan['newFiles'] as $path => $content) {
+        if (!OsjPublishing::paginationAllowed($path, $site['editableFiles'] ?? [])) {
+            $missing[] = $path;
+        }
         if (!$parentWritable($root, $path)) {
             $unwritable[] = $path;
         }

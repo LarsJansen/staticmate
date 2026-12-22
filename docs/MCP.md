@@ -48,7 +48,7 @@ Choose one `update_preview` input mode:
 | Full HTML | `html` only | Deliberately supply the complete revised document. |
 | Markdown | `title` **and** `markdown` only | Deliberately replace the entire `entry-content` region; surrounding article layout and identity remain. This can remove custom elements inside that region. |
 
-Targeted mode is available only on an `edit_article` preview. `metadata` supports `title` and `description`; description also supplies the existing OSJ listing excerpt. These updates synchronise the page title, social metadata and article structured data. Use exact patches for headings, links, paragraphs, related/series navigation and other existing HTML fields. For an intentional category/tag change, patch the article's `category-SLUG` / `tag-SLUG` classes and its visible taxonomy links/labels and relevant structured data together. Existing taxonomy archives are updated automatically; creating a new taxonomy/archive is outside this feature.
+Targeted mode is available only on an `edit_article` preview. `metadata` supports `title` and `description`; description also supplies the existing OSJ listing excerpt. These updates synchronise the page title, social metadata and article structured data. Use exact patches for headings, links, paragraphs, related/series navigation and other existing HTML fields. For an intentional category/tag change, patch the article's `category-SLUG` / `tag-SLUG` classes and its visible taxonomy links/labels and relevant structured data together. Existing taxonomy archives are updated automatically. Owners can enable [new tag archives](#optional-tag-archives) for the OSJ profile.
 
 For example, a typo correction:
 
@@ -66,13 +66,44 @@ This uses the OSJ theme's original `div.featured-image` immediately after the ar
 
 Review the latest preview, then call `request_publication` with its exact current `revision` and **all referenced staged `imageIds`**. OSJ generates listing changes automatically; omit manual `replacements`. The password-protected review explicitly labels an existing-article update, identifies destinations and staged images, and shows changed source regions plus complete before/proposed sources. Independent browser approval remains mandatory. No public file changes before approval.
 
-Edits preserve the canonical URL, slug/path, original publication date, author, HTML post identifiers and structured-data identity. A changed preview receives a modification timestamp that is frozen with the approved revision. OSJ replaces existing homepage, category, author and tag timeline entries in place across existing pagination, updates existing RSS entries without changing GUID/publication date, updates sitemap `lastmod` and the existing search record, and omits unchanged listing files. An old article absent from RSS stays absent. Intentional taxonomy moves redistribute cards chronologically and update pagination using existing archive templates. All affected existing files must remain on the private editable allowlist; StaticMate refuses an unconfigured destination rather than silently broadening policy. It discovers existing author/tag archives but does not invent missing ones.
+Edits preserve the canonical URL, slug/path, original publication date, author, HTML post identifiers and structured-data identity. A changed preview receives a modification timestamp that is frozen with the approved revision. OSJ replaces existing homepage, category, author and tag timeline entries in place across existing pagination, updates existing RSS entries without changing GUID/publication date, updates sitemap `lastmod` and the existing search record, and omits unchanged listing files. An old article absent from RSS stays absent. Intentional taxonomy moves redistribute cards chronologically and update pagination using existing archive templates. By default, every affected existing file must appear in the owner's editable list. New pagination pages require the corresponding archive index on that list.
+
+With the optional OSJ profile, setting `osj_manage_pagination` to `true` in private configuration also allows the planner to update and retire pages 2 through 30 of an authorised archive. For example, listing `build-diary/index.html` covers `build-diary/page/2/index.html` and leaves sibling and nested archives outside that permission. Only generated index pages qualify. Changes still appear in the same approval and rollback. Changing the setting invalidates existing preview revisions and pending publication requests.
 
 The original article SHA-256 is checked before preparing a request and frozen before-bytes are rechecked under the publication lock at approval. A competing edit or external change causes rejection. Reopen with `edit_article` and reapply the intended changes against the current article; there is no silent overwrite or automatic rebase. Preview revisions, approval expiry, password/CSRF checks, transactional recovery and rollback concurrency checks still apply.
 
 `request_rollback` reverses an edit by restoring its original article and affected listings, rather than deleting the article. Newly installed staged images are reversed with the same transaction. Rollback refuses files changed by later work. Existing draft/request/publication formats remain readable: new edit fields are optional, older drafts default to creation, and old publication/rollback records use the same before/after snapshots. No state migration or invalidation is required.
 
+## Optional tag archives
 
+The OSJ profile can add an article to existing tag archives and create missing ones. Generic sites and managed document adapters keep their existing file rules. Both archive options are off by default.
+
+1. Copy [the example template](../examples/tag-archive.html) into the static site as `templates/tag.html`. Adapt the branding, navigation and CSS to your site. Use only public content in this file. Keep the title separator, body class, canonical link, empty timeline and pagination element in the example.
+2. Add the following settings to your existing private configuration. A template path is relative to the site root. The template uses `{{tag}}` for escaped display text, `{{slug}}` for the URL segment and `{{canonical}}` for the absolute URL. Use those placeholders only in HTML text or quoted attributes.
+
+   ```json
+   {
+       "site_profile": "osj",
+       "osj_manage_pagination": true,
+       "osj_tag_template": "templates/tag.html"
+   }
+   ```
+
+3. Add the existing `wp-sitemap-taxonomies-post_tag-1.xml` to the editable list with `php bin/configure-site.php --add-editable wp-sitemap-taxonomies-post_tag-1.xml`. Review the dry run, then repeat with `--apply`. The sitemap must be a standard XML sitemap URL set. The service account needs to read the template and write to the tag and sitemap directories.
+4. Use a full HTML preview with matching classes and visible footer links, or edit an existing article. Here is the relevant fragment.
+
+   ```html
+   <article class="post category-build-diary tag-php-tools">
+       <div class="entry-content"><p>Article body</p></div>
+       <footer>
+           <div class="post-tags"><a rel="tag" href="/tag/php-tools/">PHP Tools</a></div>
+       </footer>
+   </article>
+   ```
+
+The planner takes tag slugs from the main article's classes. Each new tag needs one matching footer link. Use lowercase ASCII letters and digits separated by single hyphens, up to 80 characters. The visible label supplies the capitalisation. A link in the article body alone cannot create an archive.
+
+Setting `osj_tag_template` authorises the planner to maintain the exact `tag/SLUG/index.html` files for the article's previous and proposed tags. The permission lasts for that request and the editable list stays unchanged. New directories, cards and sitemap entries appear in the same review. An occupied destination, duplicate sitemap entry or missing archive for a previously used tag stops the request. Removing the last article leaves the tag index in place. A rollback of the original creation removes the new files and empty directories if they still match the approved state.
 
 ## Generic publication example
 
