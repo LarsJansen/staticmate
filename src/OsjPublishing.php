@@ -9,6 +9,7 @@ namespace StaticMate;
  */
 final class OsjPublishing
 {
+    private const PAGE = '~^((?:[a-z0-9][a-z0-9-]*/){0,3})page/(?:[2-9]|[12][0-9]|30)/index\.html$~D';
     private const CATEGORIES = [
         'ai-assisted-building' => 'AI-Assisted Building',
         'build-diary' => 'Build Diary',
@@ -29,6 +30,13 @@ final class OsjPublishing
             || !in_array($timezone, \DateTimeZone::listIdentifiers(), true)) {
             throw new Problem('Invalid OSJ site URL or time zone.');
         }
+    }
+
+    /** Limit derived access to numbered pages under an explicitly authorised listing. */
+    public static function paginationAllowed(string $path, array $editableFiles): bool
+    {
+        return preg_match(self::PAGE, $path, $match) === 1
+            && (in_array($match[1] . 'index.html', $editableFiles, true) || in_array($path, $editableFiles, true));
     }
 
     public function render(string $path, string $title, string $body): string
@@ -315,7 +323,7 @@ final class OsjPublishing
                 $base = $match[1] === 'tag' ? 'tag/' . $match[2] : $match[2];
                 if ($match[1] === 'category' && !isset(self::CATEGORIES[$match[2]])) {
                     $candidates = array_values(array_unique(array_filter($knownBases,
-                        fn ($candidate) => basename($candidate) === $match[2]
+                        fn ($candidate) => !str_starts_with($candidate, 'tag/') && basename($candidate) === $match[2]
                             && $this->exists($candidate . '/index.html')
                             && str_contains($this->read($candidate . '/index.html'), 'class="timeline-list"'))));
                     if (count($candidates) === 1) { $base = $candidates[0]; }
@@ -416,7 +424,7 @@ final class OsjPublishing
             }
             $escUrl = self::escape($url);
             foreach ($allCards as $card) {
-                if (str_contains($card, 'href="' . $escUrl . '"')) {
+                if ($this->cardMatches($card, $url)) {
                     throw new Problem('OSJ listing already contains the proposed article: ' . $url);
                 }
             }
@@ -490,12 +498,27 @@ final class OsjPublishing
         if ($from >= 2) {
             $html = preg_replace('~(&#8211;\s*)Page\s+' . $from . '(?=\s*&#8211;)~',
                 '$1Page ' . $page, $html, 1) ?? $html;
-            $html = str_replace('paged-' . $from, 'paged-' . $page, $html);
+            $html = preg_replace_callback('~<body class="[^"]*">~',
+                static fn (array $m): string => str_replace('paged-' . $from, 'paged-' . $page, $m[0]), $html, 1)
+                ?? throw new Problem('Unable to update archive page classes.');
         } else {
             $html = self::replaceOne($html, '~<title>([^<]+&#8211; )~', '<title>$1Page ' . $page . ' &#8211; ');
             $html = self::replaceOne($html, '~<body class="([^"]*)">~',
                 '<body class="$1 paged paged-' . $page . '">');
         }
+        $canonical = self::escape($this->siteUrl . '/' . substr($this->pagePath($base, $page), 0, -strlen('index.html')));
+        $link = '<link rel="canonical" href="' . $canonical . '" />';
+        $pattern = '~<link\b[^>]*rel=["\x27]canonical["\x27][^>]*>~i';
+        $html = preg_match($pattern, $html)
+            ? self::replaceOne($html, $pattern, $link)
+            : self::replaceOne($html, '~</head>~i', $link . "\n</head>");
+        $title = $this->capture($html, '~<title>([^<]+)</title>~', 'archive page title');
+        $html = preg_replace_callback('~(<meta (?:property="og:title"|name="twitter:title") content=")[^"]+~',
+            static fn (array $m): string => $m[1] . $title, $html)
+            ?? throw new Problem('Unable to update archive social title.');
+        $html = preg_replace_callback('~(<meta property="og:url" content=")[^"]+~',
+            static fn (array $m): string => $m[1] . $canonical, $html)
+            ?? throw new Problem('Unable to update archive social URL.');
         // A copied static page must not inherit another page's saved counter.
         $html = preg_replace('~Page hits:\s*[\d,]+~', 'Page hits: 0', $html) ?? $html;
         $html = preg_replace('~Page loaded in:\s*[\d.]+s~', 'Page loaded in: 0.000s', $html) ?? $html;

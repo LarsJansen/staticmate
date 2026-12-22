@@ -30,6 +30,7 @@ REGEX;
     private readonly int $maxApprovalBytes;
     private readonly ApprovalStore $approvals;
     private readonly ?OsjPublishing $osj;
+    private readonly bool $managePagination;
 
     private readonly ?string $readGate;
 
@@ -76,6 +77,11 @@ REGEX;
         if (!in_array($settings['site_profile'] ?? null, [null, 'osj'], true)) {
             throw new Problem('Unsupported optional site publishing profile.');
         }
+        $managePagination = $settings['osj_manage_pagination'] ?? false;
+        if (!is_bool($managePagination) || ($managePagination && ($settings['site_profile'] ?? null) !== 'osj')) {
+            throw new Problem('osj_manage_pagination requires a boolean and the OSJ profile when enabled.');
+        }
+        $this->managePagination = $managePagination;
         $this->readGate = $settings['publication_read_gate'] ?? null;
         if ($document !== null && ($settings['site_profile'] ?? null) !== null) {
             throw new Problem('Managed documents cannot be combined with a built-in profile.');
@@ -602,7 +608,9 @@ REGEX;
                 }
                 $path = $replacement['path'];
                 $key = strtolower($path);
-                if (isset($seen[$key]) || !in_array($path, $config['editableFiles'], true)) {
+                $editable = in_array($path, $config['editableFiles'], true)
+                    || ($this->managePagination && OsjPublishing::paginationAllowed($path, $config['editableFiles']));
+                if (isset($seen[$key]) || !$editable) {
                     throw new Problem("Duplicate or unconfigured replacement path: $path");
                 }
                 $seen[$key] = true;
@@ -621,7 +629,7 @@ REGEX;
             }
             foreach ($automaticNewPages as $path => $content) {
                 if (!is_string($path) || !is_string($content)
-                    || !preg_match('~^(?:[a-z][a-z0-9-]*/){0,3}page/(?:[2-9]|[1-9][0-9]+)/index\.html$~D', $path)) {
+                    || !OsjPublishing::paginationAllowed($path, $config['editableFiles'])) {
                     throw new Problem('Invalid automatically generated OSJ pagination path.');
                 }
                 $this->requireExtension($path, ['html'], write: true);
@@ -639,8 +647,9 @@ REGEX;
                     'after' => $content, 'mode' => 0644];
             }
             foreach ($automaticDeletedPages as $path) {
-                if (!preg_match('~^(?:[a-z][a-z0-9-]*/){0,3}page/(?:[2-9]|[1-9][0-9]+)/index\\.html$~D', $path)
-                    || !in_array($path, $config['editableFiles'], true) || isset($seen[strtolower($path)])) {
+                if (!OsjPublishing::paginationAllowed($path, $config['editableFiles'])
+                    || (!$this->managePagination && !in_array($path, $config['editableFiles'], true))
+                    || isset($seen[strtolower($path)])) {
                     throw new Problem('Unconfigured or invalid archive deletion path.');
                 }
                 $seen[strtolower($path)] = true;
@@ -1313,6 +1322,9 @@ REGEX;
     private function setupHash(?array $config): string
     {
         $setup = $this->document === null ? $config : [$config, $this->document->identity()];
+        if ($this->managePagination) {
+            $setup = [$setup, 'osj_manage_pagination'];
+        }
         return hash('sha256', json_encode($setup, JSON_THROW_ON_ERROR));
     }
 

@@ -22,6 +22,7 @@ namespace StaticMate {
 
 namespace {
 use StaticMate\Problem;
+use StaticMate\OsjPublishing;
 use StaticMate\Site;
 
 require dirname(__DIR__) . '/vendor/autoload.php';
@@ -170,7 +171,10 @@ HTML;
         . '<body class="home blog"><div class="timeline-list">' . implode("\n", $ten) . '</div>'
         . '<nav class="pagination latest-posts-pagination" aria-label="Latest posts pagination">'
         . '<span aria-current="page" class="page-numbers current">1</span></nav></body></html>';
-    $category = '<!doctype html><html><head><title>Build Diary &#8211; Old Stack Journal</title></head>'
+    $category = '<!doctype html><html><head><title>Build Diary &#8211; Old Stack Journal</title>'
+        . '<link rel="canonical" href="https://oldstackjournal.com/build-diary/" />'
+        . '<meta property="og:url" content="https://oldstackjournal.com/build-diary/">'
+        . '<meta name="twitter:title" content="Build Diary"></head>'
         . '<body class="archive category-build-diary"><div class="timeline-list">' . implode("\n", $ten) . '</div>'
         . '<nav class="navigation pagination" aria-label="Posts pagination"><h2 class="screen-reader-text">Posts pagination</h2>'
         . '<div class="nav-links"><span aria-current="page" class="page-numbers current">1</span></div></nav></body></html>';
@@ -191,6 +195,47 @@ HTML;
     verify(str_contains(file_get_contents("$site/page/2/index.html"), 'Page 2')
         && str_contains(file_get_contents("$site/build-diary/page/2/index.html"), 'paged-2'),
         'Generated pages do not have appropriate page metadata');
+    $categoryPage = file_get_contents("$site/build-diary/page/2/index.html");
+    verify(substr_count($categoryPage, 'rel="canonical"') === 1
+        && str_contains($categoryPage, 'rel="canonical" href="https://oldstackjournal.com/build-diary/page/2/"')
+        && str_contains($categoryPage, 'property="og:url" content="https://oldstackjournal.com/build-diary/page/2/"')
+        && str_contains($categoryPage, 'name="twitter:title" content="Build Diary &#8211; Page 2'),
+        'Copied page kept the first page metadata');
+    // The next publication needs to update the pages created by the previous one.
+    verify(OsjPublishing::paginationAllowed('page/2/index.html', ['index.html']), 'Home pagination denied');
+    verify(OsjPublishing::paginationAllowed('tag/3d/page/30/index.html', ['tag/3d/index.html']), 'Last tag page denied');
+    foreach (['tag/other/page/2/index.html', 'tag/3d/index.html', 'tag/3d/page/1/index.html',
+        'tag/3d/page/31/index.html', 'tag/3d/page/02/index.html', 'tag/3d/page/2/other.html'] as $invalid) {
+        verify(!OsjPublishing::paginationAllowed($invalid, ['index.html', 'tag/3d/index.html']), "Unexpected permission for $invalid");
+    }
+    $pageTwo = file_get_contents("$site/build-diary/page/2/index.html");
+    $laterPath = 'build-diary/later-entry/index.html';
+    $later = $publisher->createPreview($laterPath, 'Later entry', 'Keep every older article.');
+    try {
+        $publisher->requestPublication($later['id'], $later['revision']);
+        throw new RuntimeException('An existing page must still require explicit permission by default.');
+    } catch (Problem $e) {
+        verify(str_contains($e->getMessage(), 'unconfigured replacement path: page/2/index.html'), $e->getMessage());
+    }
+    $managed = new Site($settings + ['osj_manage_pagination' => true]);
+    try {
+        $managed->requestPublication($later['id'], $later['revision']);
+        throw new RuntimeException('Stale setup accepted after archive policy changed');
+    } catch (Problem $e) {
+        verify(str_contains($e->getMessage(), 'setup changed'), $e->getMessage());
+    }
+    $later = $managed->createPreview($laterPath, 'Later entry', 'Keep every older article.');
+    $laterRequest = $managed->requestPublication($later['id'], $later['revision']);
+    verify(in_array('page/2/index.html', $laterRequest['paths'], true)
+        && in_array('build-diary/page/2/index.html', $laterRequest['paths'], true)
+        && file_get_contents("$site/build-diary/page/2/index.html") === $pageTwo, 'Page two changed before review');
+    $managed->executeRequest($laterRequest['requestId']);
+    $laterPage = file_get_contents("$site/build-diary/page/2/index.html");
+    verify(substr_count($laterPage, 'href="/older-9/"') === 1 && substr_count($laterPage, 'href="/older-10/"') === 1,
+        'Existing archive page lost or duplicated a card');
+    $managed->executeRequest($managed->requestRollback($later['id'])['requestId']);
+    verify(file_get_contents("$site/build-diary/page/2/index.html") === $pageTwo, 'Page two rollback failed');
+    echo "PASS repeat publication across paginated archives and rollback\n";
     $undoOverflow = $publisher->requestRollback($second['id']);
     $publisher->executeRequest($undoOverflow['requestId']);
     verify(!is_file("$site/page/2/index.html") && !is_file("$site/build-diary/page/2/index.html"),
