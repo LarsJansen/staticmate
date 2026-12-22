@@ -9,6 +9,8 @@ namespace StaticMate;
  */
 final class OsjPublishing
 {
+    private const ARTICLE = '(//article[.//div[contains(concat(" ",normalize-space(@class)," ")," entry-content ")]])[1]';
+    private const TAG_SITEMAP = 'wp-sitemap-taxonomies-post_tag-1.xml';
     private const PAGE = '~^((?:[a-z0-9][a-z0-9-]*/){0,3})page/(?:[2-9]|[12][0-9]|30)/index\.html$~D';
     private const CATEGORIES = [
         'ai-assisted-building' => 'AI-Assisted Building',
@@ -25,6 +27,7 @@ final class OsjPublishing
         private readonly string $siteUrl,
         private readonly string $templateArticle,
         private readonly string $timezone = 'Pacific/Auckland',
+        private readonly ?string $tagTemplate = null,
     ) {
         if (!preg_match('~^https://[a-z0-9.-]+$~D', $siteUrl)
             || !in_array($timezone, \DateTimeZone::listIdentifiers(), true)) {
@@ -151,6 +154,8 @@ final class OsjPublishing
         $categoryChanged = $oldCategories !== $newCategories;
         $archivePaths = array_unique([...$editableFiles, ...$this->editArchives($path, $original, $html, $oldMemberships, $newMemberships)]);
         $membershipChanges = array_unique([...array_diff($oldMemberships, $newMemberships), ...array_diff($newMemberships, $oldMemberships)]);
+        $tagArchives = $this->managedTags([...$oldMemberships, ...$newMemberships]);
+        $tagShells = $this->newTagShells($html, $tagArchives, $oldMemberships, $changes);
         foreach ($archivePaths as $listing) {
             if (!str_ends_with($listing, '.html')) { continue; }
             $before = $this->read($listing);
@@ -194,11 +199,14 @@ final class OsjPublishing
         // Moving taxonomy membership redistributes the existing cards without
         // changing publication dates, URLs or archive templates.
         foreach ($membershipChanges as $base) {
-            $paths = $this->listingPages($base);
+            $paths = isset($tagShells[$base]) ? [$this->pagePath($base, 1)] : $this->listingPages($base);
             $cards = [];
             $pages = [];
             foreach ($paths as $file) {
-                $source = $changes[$file] ?? $this->read($file);
+                $source = $tagShells[$base] ?? $changes[$file] ?? $this->read($file);
+                if (in_array($base, $tagArchives, true) && !isset($tagShells[$base])) {
+                    $this->timelineCards($file, allowEmpty: $file === $this->pagePath($base, 1));
+                }
                 preg_match_all('~<article class="timeline-item\\b[\\s\\S]*?</article>~', $source, $matches);
                 $pages[] = ['path' => $file, 'source' => $source, 'capacity' => max(1, count($matches[0]))];
                 foreach ($matches[0] as $card) {
@@ -233,7 +241,7 @@ final class OsjPublishing
                 $after = $this->replaceCardsAllowEmpty($source, $slice);
                 if (!isset($pages[$i])) { $after = $this->newArchivePage($after, $i + 1, count($pages), $base); }
                 if ($required !== count($pages)) { $after = $this->rewritePager($after, $base, $i + 1, $required); }
-                if (isset($pages[$i])) {
+                if (isset($pages[$i]) && !isset($tagShells[$base])) {
                     if ($after !== $this->read($file)) { $changes[$file] = $after; }
                 } else { $creations[$file] = $after; }
             }
@@ -306,7 +314,78 @@ final class OsjPublishing
         foreach ($changes as $file => $content) {
             $replacements[] = ['path' => $file, 'content' => $content, 'expectedSha256' => hash('sha256', $this->read($file))];
         }
-        return ['replacements' => $replacements, 'newFiles' => $creations, 'deletedFiles' => $deletions];
+        return ['replacements' => $replacements, 'newFiles' => $creations, 'deletedFiles' => $deletions,
+            'tagArchives' => $tagArchives, 'newTagArchives' => array_keys($tagShells)];
+    }
+
+    /** Paths are derived from the main article's classes, never from arbitrary links. */
+    private function managedTags(array $memberships): array
+    {
+        if ($this->tagTemplate === null) { return []; }
+        $tags = array_values(array_unique(array_filter($memberships, static fn ($base) => str_starts_with($base, 'tag/'))));
+        if (count($tags) > 100) { throw new Problem('Too many tag archives in one publication.'); }
+        foreach ($tags as $base) {
+            if (!preg_match('~^tag/[a-z0-9]+(?:-[a-z0-9]+)*$~D', $base) || strlen(basename($base)) > 80) {
+                throw new Problem('Invalid tag archive slug.');
+            }
+        }
+        return $tags;
+    }
+
+    /** Render missing tag indexes in memory and stage one sitemap update for the whole request. */
+    private function newTagShells(string $html, array $tags, array $previous, array &$changes): array
+    {
+        $missing = array_filter($tags, fn ($base) => !$this->exists($base . '/index.html'));
+        if (!$missing) { return []; }
+
+        $xp = ArticleEditing::document($html);
+        $links = $xp->query(self::ARTICLE . '//footer//*[contains(concat(" ",normalize-space(@class)," ")," post-tags ")]'
+            . '//a[contains(concat(" ",normalize-space(@rel)," ")," tag ")]');
+        $labels = [];
+        foreach ($links as $link) {
+            $href = $link->getAttribute('href');
+            if (str_starts_with($href, $this->siteUrl . '/')) { $href = substr($href, strlen($this->siteUrl)); }
+            if (preg_match('~^/(tag/[a-z0-9]+(?:-[a-z0-9]+)*)/$~D', $href, $match)) {
+                $labels[$match[1]][] = trim($link->textContent);
+            }
+        }
+
+        $template = $this->read($this->tagTemplate);
+        if (!str_contains($template, '{{tag}}') || !str_contains($template, '{{canonical}}')
+            || !preg_match('~<title>[^<]+&#8211; [^<]+</title>~', $template)
+            || !preg_match('~<body class="[^"]*">~', $template)
+            || substr_count($template, 'class="timeline-list"') !== 1
+            || !preg_match('~<div class="timeline-list">\s*</div>~', $template)
+            || str_contains($template, '<article class="timeline-item')
+            || substr_count($template, '<nav class="navigation pagination"') !== 1) {
+            throw new Problem('Tag template needs an archive title, body class, label, canonical URL, empty timeline and pagination.');
+        }
+        $map = $this->read(self::TAG_SITEMAP);
+        $shells = [];
+        $bytes = 0;
+        foreach ($missing as $base) {
+            if (in_array($base, $previous, true) || file_exists($this->root . '/' . $base) || is_link($this->root . '/' . $base)) {
+                throw new Problem("Cannot recreate a missing or occupied tag archive: $base");
+            }
+            if (count($labels[$base] ?? []) !== 1 || !preg_match('/^[^\p{Cc}]{1,100}$/uD', $labels[$base][0])) {
+                throw new Problem("New tag needs one matching footer link and label: $base");
+            }
+            $url = '/' . $base . '/';
+            $shell = strtr($template, ['{{tag}}' => self::escape($labels[$base][0]),
+                '{{slug}}' => basename($base), '{{canonical}}' => self::escape($this->siteUrl . $url)]);
+            $bytes += strlen($shell);
+            if ($bytes > 4194304) {
+                throw new Problem('New tag templates exceed the OSJ publication size limit.');
+            }
+            $canonical = ArticleEditing::document($shell)->query('//head/link[@rel="canonical"]/@href');
+            if ($canonical->length !== 1 || $canonical->item(0)->nodeValue !== $this->siteUrl . $url) {
+                throw new Problem('Tag template needs one matching canonical link.');
+            }
+            $shells[$base] = $shell;
+            $map = $this->sitemap($map, $url);
+        }
+        $changes[self::TAG_SITEMAP] = $map;
+        return $shells;
     }
 
     private function memberships(string $html, string $articlePath, array $editableFiles): array
@@ -316,7 +395,7 @@ final class OsjPublishing
         foreach ($editableFiles as $file) {
             if (str_ends_with($file, '/index.html')) { $knownBases[] = dirname($file); }
         }
-        $class = ArticleEditing::value($html, '(//article[.//div[contains(concat(" ",normalize-space(@class)," ")," entry-content ")]])[1]/@class');
+        $class = ArticleEditing::value($html, self::ARTICLE . '/@class');
         $paths = [];
         foreach (preg_split('/\\s+/', $class) as $token) {
             if (preg_match('/^(category|tag)-([a-z0-9][a-z0-9-]*)$/D', $token, $match)) {
@@ -413,12 +492,17 @@ final class OsjPublishing
             && str_contains($this->read($listingBase . '/index.html'), 'class="timeline-list"')) {
             $bases[$listingBase] = 'h2';
         }
+        $tagArchives = $this->tagTemplate === null ? [] : $this->managedTags($this->memberships($html, $articlePath, []));
+        $tagShells = $this->newTagShells($html, $tagArchives, [], $new);
+        foreach ($tagArchives as $base) { $bases[$base] = 'h2'; }
         foreach ($bases as $base => $heading) {
-            $paths = $this->listingPages($base);
-            $pages = [];
+            $paths = isset($tagShells[$base]) ? [] : $this->listingPages($base);
+            $pages = isset($tagShells[$base])
+                ? [['path' => $this->pagePath($base, 1), 'before' => $tagShells[$base], 'count' => 0]] : [];
             $allCards = [];
             foreach ($paths as $path) {
-                [$old, $cards] = $this->timelineCards($path);
+                [$old, $cards] = $this->timelineCards($path,
+                    allowEmpty: $path === $this->pagePath($base, 1) && in_array($base, $tagArchives, true));
                 $pages[] = ['path' => $path, 'before' => $old, 'count' => count($cards)];
                 array_push($allCards, ...$cards);
             }
@@ -450,14 +534,14 @@ final class OsjPublishing
                 if ($slice === []) {
                     throw new Problem('OSJ generated an empty archive page.');
                 }
-                $after = $this->replaceCards($template, $slice);
+                $after = $this->replaceCardsAllowEmpty($template, $slice);
                 if (!$present) {
                     $after = $this->newArchivePage($after, $i + 1, count($pages), $base);
                 }
                 if ($requiredPages !== count($pages)) {
                     $after = $this->rewritePager($after, $base, $i + 1, $requiredPages);
                 }
-                if ($present) {
+                if ($present && !isset($tagShells[$base])) {
                     if ($after !== $template) {
                         $new[$path] = $after;
                     }
@@ -483,7 +567,8 @@ final class OsjPublishing
             $before = $this->read($path);
             $replacements[] = ['path' => $path, 'content' => $content, 'expectedSha256' => hash('sha256', $before)];
         }
-        return ['replacements' => $replacements, 'newFiles' => $creations];
+        return ['replacements' => $replacements, 'newFiles' => $creations,
+            'tagArchives' => $tagArchives, 'newTagArchives' => array_keys($tagShells)];
     }
 
     private function pagePath(string $base, int $page): string
@@ -532,6 +617,9 @@ final class OsjPublishing
             $inside = '';
         } else {
             $pattern = '~<nav class="navigation pagination"[^>]*>[\s\S]*?</nav>~';
+            if (str_starts_with($base, 'tag/') && $total === 2 && !preg_match($pattern, $html)) {
+                $pattern = '~<div class="pagination">\s*</div>~';
+            }
             $inside = '<h2 class="screen-reader-text">Posts pagination</h2><div class="nav-links">';
         }
         $link = fn (int $page): string => $page === 1 ? '/' . ($base === '' ? '' : $base . '/')
@@ -575,9 +663,14 @@ final class OsjPublishing
         return $paths;
     }
 
-    private function timelineCards(string $path): array
+    private function timelineCards(string $path, bool $allowEmpty = false): array
     {
         $source = $this->read($path);
+        if ($allowEmpty && substr_count($source, 'class="timeline-list"') === 1
+            && preg_match('~<div class="timeline-list">\s*</div>~', $source)
+            && !str_contains($source, '<article class="timeline-item')) {
+            return [$source, []];
+        }
         if (substr_count($source, 'class="timeline-list"') !== 1
             || preg_match_all('~<article class="timeline-item\b[\s\S]*?</article>~', $source, $matches) < 1) {
             throw new Problem("OSJ archive format is unexpected: $path");
@@ -627,16 +720,23 @@ final class OsjPublishing
         return $updated;
     }
 
-    private function sitemap(string $xml, string $url, \DateTimeImmutable $date): string
+    private function sitemap(string $xml, string $url, ?\DateTimeImmutable $date = null): string
     {
         $canonical = $this->siteUrl . $url;
-        if (str_contains($xml, '<loc>' . self::escape($canonical) . '</loc>')) {
-            throw new Problem('Sitemap already contains this article.');
+        $document = new \DOMDocument();
+        if (!@$document->loadXML($xml, LIBXML_NONET) || $document->documentElement?->localName !== 'urlset'
+            || $document->documentElement->namespaceURI !== 'http://www.sitemaps.org/schemas/sitemap/0.9') {
+            throw new Problem('Existing OSJ sitemap is invalid.');
+        }
+        foreach ($document->getElementsByTagNameNS($document->documentElement->namespaceURI, 'loc') as $location) {
+            if (trim($location->textContent) === $canonical) {
+                throw new Problem('Sitemap already contains this URL.');
+            }
         }
         $loc = self::escape($canonical);
-        $entry = '<url><loc>' . $loc . '</loc><lastmod>' . $date->format(DATE_ATOM) . '</lastmod></url>';
+        $entry = '<url><loc>' . $loc . '</loc>'
+            . ($date === null ? '' : '<lastmod>' . $date->format(DATE_ATOM) . '</lastmod>') . '</url>';
         $updated = self::replaceOne($xml, '~(<urlset\b[^>]*>)~', '$1' . "\n  " . $entry);
-        $document = new \DOMDocument();
         if (!@$document->loadXML($updated, LIBXML_NONET)) {
             throw new Problem('Generated OSJ sitemap XML is invalid.');
         }

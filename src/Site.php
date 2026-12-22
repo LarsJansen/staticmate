@@ -31,6 +31,7 @@ REGEX;
     private readonly ApprovalStore $approvals;
     private readonly ?OsjPublishing $osj;
     private readonly bool $managePagination;
+    private readonly ?string $tagTemplate;
 
     private readonly ?string $readGate;
 
@@ -82,6 +83,12 @@ REGEX;
             throw new Problem('osj_manage_pagination requires a boolean and the OSJ profile when enabled.');
         }
         $this->managePagination = $managePagination;
+        $template = $settings['osj_tag_template'] ?? null;
+        if ($template !== null && (($settings['site_profile'] ?? null) !== 'osj' || !is_string($template)
+            || !preg_match('~^(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\.html$~D', $template))) {
+            throw new Problem('osj_tag_template needs the OSJ profile and a site-relative HTML template path.');
+        }
+        $this->tagTemplate = $template;
         $this->readGate = $settings['publication_read_gate'] ?? null;
         if ($document !== null && ($settings['site_profile'] ?? null) !== null) {
             throw new Problem('Managed documents cannot be combined with a built-in profile.');
@@ -93,7 +100,7 @@ REGEX;
         $this->osj = ($settings['site_profile'] ?? null) === 'osj'
             ? new OsjPublishing($this->root, (string) ($settings['site_url'] ?? ''),
                 (string) ($settings['osj_template_article'] ?? 'notes-opinions/what-i-want-old-stack-journal-to-be/index.html'),
-                (string) ($settings['osj_timezone'] ?? 'Pacific/Auckland'))
+                (string) ($settings['osj_timezone'] ?? 'Pacific/Auckland'), $this->tagTemplate)
             : null;
     }
 
@@ -514,6 +521,8 @@ REGEX;
             if ($this->document !== null && $replacements !== []) {
                 throw new Problem('Managed articles do not accept manual file replacements.');
             }
+            $editableFiles = $config['editableFiles'] ?? [];
+            $newTagIndexes = [];
             $automaticNewPages = [];
             $automaticDeletedPages = [];
             $editing = ($draft['operation'] ?? 'create') === 'edit';
@@ -534,6 +543,18 @@ REGEX;
                 $plan = $editing
                     ? $this->osj->planEdit($draft['articlePath'], $draft['files'][0]['before'], $draft['files'][0]['after'], $config['editableFiles'])
                     : $this->osj->plan($draft['articlePath'], $draft['files'][0]['after']);
+                // Only the trusted OSJ planner may derive tag indexes for this one review.
+                if ($this->tagTemplate !== null) {
+                    foreach ($plan['tagArchives'] as $base) {
+                        if (!preg_match('~^tag/[a-z0-9]+(?:-[a-z0-9]+)*$~D', $base)) {
+                            throw new Problem('Invalid OSJ tag archive path.');
+                        }
+                        $editableFiles[] = $base . '/index.html';
+                        if (in_array($base, $plan['newTagArchives'], true)) {
+                            $newTagIndexes[$base . '/index.html'] = true;
+                        }
+                    }
+                }
                 $replacements = $plan['replacements'];
                 $automaticNewPages = $plan['newFiles'];
                 $automaticDeletedPages = $plan['deletedFiles'] ?? [];
@@ -608,8 +629,8 @@ REGEX;
                 }
                 $path = $replacement['path'];
                 $key = strtolower($path);
-                $editable = in_array($path, $config['editableFiles'], true)
-                    || ($this->managePagination && OsjPublishing::paginationAllowed($path, $config['editableFiles']));
+                $editable = in_array($path, $editableFiles, true)
+                    || ($this->managePagination && OsjPublishing::paginationAllowed($path, $editableFiles));
                 if (isset($seen[$key]) || !$editable) {
                     throw new Problem("Duplicate or unconfigured replacement path: $path");
                 }
@@ -629,13 +650,13 @@ REGEX;
             }
             foreach ($automaticNewPages as $path => $content) {
                 if (!is_string($path) || !is_string($content)
-                    || !OsjPublishing::paginationAllowed($path, $config['editableFiles'])) {
-                    throw new Problem('Invalid automatically generated OSJ pagination path.');
+                    || (!isset($newTagIndexes[$path]) && !OsjPublishing::paginationAllowed($path, $editableFiles))) {
+                    throw new Problem('Invalid automatically generated OSJ archive path.');
                 }
                 $this->requireExtension($path, ['html'], write: true);
                 $key = strtolower($path);
                 if (isset($seen[$key]) || $this->current($path, allowMissingParents: true) !== null) {
-                    throw new Problem("Generated pagination file already exists: $path");
+                    throw new Problem("Generated archive file already exists: $path");
                 }
                 $seen[$key] = true;
                 $this->validateContent($path, $content);
@@ -647,8 +668,8 @@ REGEX;
                     'after' => $content, 'mode' => 0644];
             }
             foreach ($automaticDeletedPages as $path) {
-                if (!OsjPublishing::paginationAllowed($path, $config['editableFiles'])
-                    || (!$this->managePagination && !in_array($path, $config['editableFiles'], true))
+                if (!OsjPublishing::paginationAllowed($path, $editableFiles)
+                    || (!$this->managePagination && !in_array($path, $editableFiles, true))
                     || isset($seen[strtolower($path)])) {
                     throw new Problem('Unconfigured or invalid archive deletion path.');
                 }
@@ -1044,6 +1065,7 @@ REGEX;
             if ($creating && ($file['kind'] ?? 'text') === 'image') {
                 $this->requireAvailableImageDestination($path);
             }
+            if ($creating) { $this->checkNewTagDirectory($path); }
             if ($this->currentFile($file, allowMissingParents: $creating) !== $file['before']) {
                 throw new Problem("File changed since staging. Refresh the proposed changes: $path");
             }
@@ -1096,6 +1118,14 @@ REGEX;
         }
     }
 
+    private function checkNewTagDirectory(string $path): void
+    {
+        if ($this->tagTemplate !== null && preg_match('~^tag/[^/]+/index\.html$~D', $path)
+            && file_exists($this->root . '/' . dirname($path))) {
+            throw new Problem("Tag directory appeared since review: $path");
+        }
+    }
+
     private function validateFrozenFiles(array $files, string $status, array $directories): void
     {
         $publishing = $status === 'published';
@@ -1112,6 +1142,7 @@ REGEX;
                     $this->requireAvailableImageDestination($path);
                 }
             }
+            if ($creating) { $this->checkNewTagDirectory($path); }
             if ($this->currentFile($file, allowMissingParents: $creating) !== $file['before']) {
                 throw new Problem("File changed since review: $path");
             }
@@ -1322,6 +1353,9 @@ REGEX;
     private function setupHash(?array $config): string
     {
         $setup = $this->document === null ? $config : [$config, $this->document->identity()];
+        if ($this->tagTemplate !== null) {
+            $setup = [$setup, 'osj_tag_template' => $this->tagTemplate];
+        }
         if ($this->managePagination) {
             $setup = [$setup, 'osj_manage_pagination'];
         }

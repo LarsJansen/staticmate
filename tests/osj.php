@@ -162,6 +162,102 @@ HTML;
     }
     echo "PASS complete RSS and search bodies with nested blocks and a tag footer\n";
 
+    // Existing sites keep their original policy until the owner configures a tag template.
+    $tagTemplate = file_get_contents(dirname(__DIR__) . '/examples/tag-archive.html');
+    $tagMap = 'wp-sitemap-taxonomies-post_tag-1.xml';
+    $oldMap = '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+        . '<url><loc>https://oldstackjournal.com/tag/php/</loc></url></urlset>';
+    put($site, 'templates/tag.html', $tagTemplate);
+    put($site, $tagMap, $oldMap);
+    put($site, 'tag/php/index.html', $listing);
+    $tagIndex = 'tag/php-tools/index.html';
+    $tagLink = '<a href="/tag/php-tools/" rel="tag">PHP &amp; Tools</a>';
+    $tagged = str_replace(['hentry category-build-diary', '</article></main>'],
+        ['hentry category-build-diary tag-php tag-php-tools tag-3d-web',
+            '<footer><div class="post-tags"><a href="/tag/php/" rel="tag">PHP</a>' . $tagLink
+            . '<a href="https://oldstackjournal.com/tag/3d-web/" rel="tag">3D Web</a></div></footer></article></main>'],
+        $publishedHtml);
+    $deny = static function (callable $attempt, string $expected): void {
+        try { $attempt(); } catch (Problem $e) {
+            verify(str_contains($e->getMessage(), $expected), $e->getMessage());
+            return;
+        }
+        throw new RuntimeException("Expected rejection for $expected");
+    };
+    $unchanged = $publisher->createPreview($path, html: $tagged);
+    $oldPolicy = $publisher->requestPublication($unchanged['id'], $unchanged['revision']);
+    verify(!array_intersect([$tagIndex, $tagMap, 'tag/php/index.html'], $oldPolicy['paths']), 'Tag management enabled by default');
+    $generic = $settings;
+    unset($generic['site_profile']);
+    $deny(fn () => new Site($generic + ['osj_tag_template' => 'templates/tag.html']), 'OSJ profile');
+    $deny(fn () => new Site($generic + ['osj_manage_pagination' => true]), 'OSJ profile');
+    $deny(fn () => new Site($settings + ['osj_tag_template' => '../tag.html']), 'site-relative');
+    $deny(fn () => new Site($settings + ['osj_manage_pagination' => 'false']), 'requires a boolean');
+    $tags = new Site($settings + ['osj_manage_pagination' => true, 'osj_tag_template' => 'templates/tag.html']);
+    $draftTags = $tags->createPreview($path, html: $tagged);
+    $deny(fn () => $tags->requestPublication($draftTags['id'], $draftTags['revision']), 'unconfigured replacement path: ' . $tagMap);
+    $tags->configureSite(editableFiles: [...$editable, $tagMap]);
+    $policy = $tags->siteConfiguration();
+    $draftTags = $tags->createPreview($path, html: $tagged);
+    $submit = fn () => $tags->requestPublication($draftTags['id'], $draftTags['revision']);
+    $noLink = $tags->createPreview($path, html: str_replace($tagLink, '', $tagged));
+    $deny(fn () => $tags->requestPublication($noLink['id'], $noLink['revision']), 'matching footer link');
+    $deny(fn () => $tags->requestPublication($draftTags['id'], $draftTags['revision'],
+        replacements: [['path' => $tagIndex, 'content' => 'custom']]), 'omit manual replacements');
+    put($site, 'templates/tag.html', $listing);
+    $deny($submit, 'Tag template');
+    put($site, 'templates/tag.html', $tagTemplate);
+    $conflict = $submit();
+    mkdir("$site/tag/php-tools");
+    $deny(fn () => $tags->executeRequest($conflict['requestId']), 'stale');
+    $deny($submit, 'occupied');
+    rmdir("$site/tag/php-tools");
+    $staleMap = $submit();
+    put($site, $tagMap, str_replace('/tag/php/', '/tag/php-tools/', $oldMap));
+    $deny(fn () => $tags->executeRequest($staleMap['requestId']), 'stale');
+    $deny($submit, 'Sitemap already contains');
+    put($site, $tagMap, $oldMap);
+    $proposal = $submit();
+    verify($proposal['status'] === 'pending' && !array_diff([$tagIndex, 'tag/3d-web/index.html', $tagMap,
+        'tag/php/index.html'], $proposal['paths']) && !file_exists("$site/tag/php-tools")
+        && file_get_contents("$site/$tagMap") === $oldMap, 'New tag files omitted or written before approval');
+    $tags->executeRequest($proposal['requestId']);
+    $publishedMap = file_get_contents("$site/$tagMap");
+    foreach ([$tagIndex => 'PHP &amp; Tools', 'tag/3d-web/index.html' => '3D Web'] as $file => $label) {
+        $archive = file_get_contents("$site/$file");
+        $canonical = 'https://oldstackjournal.com/' . dirname($file) . '/';
+        verify(substr_count($publishedMap, "<loc>$canonical</loc>") === 1 && str_contains($archive, "<h1>$label</h1>")
+            && substr_count($archive, 'rel="canonical" href="' . $canonical . '"') === 1
+            && substr_count($archive, '/build-diary/osj-publishing-fixture/') === 1, "Invalid tag archive $file");
+    }
+    // An existing tag is maintained without adding its index to the site policy.
+    $again = $tags->createPreview('build-diary/another-entry/index.html',
+        html: str_replace('osj-publishing-fixture/', 'another-entry/', $tagged));
+    $repeat = $tags->requestPublication($again['id'], $again['revision']);
+    verify(in_array($tagIndex, $repeat['paths'], true) && !in_array($tagMap, $repeat['paths'], true),
+        'Repeat tag created a second sitemap entry');
+    $tags->executeRequest($repeat['requestId']);
+    verify(substr_count(file_get_contents("$site/$tagIndex"), 'class="timeline-item') === 2, 'Missing repeat card');
+    $tags->executeRequest($tags->requestRollback($again['id'])['requestId']);
+    $retag = $tags->editArticle($path);
+    $retag = $tags->updatePreview($retag['id'], patches: [
+        ['find' => 'tag-php-tools', 'replace' => 'tag-web-tools'],
+        ['find' => $tagLink, 'replace' => '<a href="/tag/web-tools/" rel="tag">Web Tools</a>'],
+    ]);
+    $move = $tags->requestPublication($retag['id'], $retag['revision']);
+    verify(!array_diff([$tagIndex, 'tag/web-tools/index.html', $tagMap], $move['paths']), 'Retagging missed archives');
+    $tags->executeRequest($move['requestId']);
+    verify(!str_contains(file_get_contents("$site/$tagIndex"), 'osj-publishing-fixture/')
+        && str_contains(file_get_contents("$site/tag/web-tools/index.html"), 'osj-publishing-fixture/'), 'Retagging failed');
+    $tags->executeRequest($tags->requestRollback($retag['id'])['requestId']);
+    verify(!is_dir("$site/tag/web-tools") && file_get_contents("$site/$tagMap") === $publishedMap, 'Retag rollback failed');
+    $tags->executeRequest($tags->requestRollback($draftTags['id'])['requestId']);
+    verify(!is_dir("$site/tag/php-tools") && !is_dir("$site/tag/3d-web")
+        && file_get_contents("$site/tag/php/index.html") === $listing && file_get_contents("$site/$tagMap") === $oldMap
+        && $tags->siteConfiguration() === $policy, 'Archive rollback or policy changed');
+    $publisher->configureSite(editableFiles: $editable);
+    echo "PASS optional tag template, sitemap, conflicts, approval, retagging and rollback\n";
+
     // Overflow must create real new pages, fix the old pagers and roll back all of it.
     $ten = [];
     for ($n = 1; $n <= 10; ++$n) {

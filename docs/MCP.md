@@ -48,7 +48,7 @@ Choose one `update_preview` input mode:
 | Full HTML | `html` only | Deliberately supply the complete revised document. |
 | Markdown | `title` **and** `markdown` only | Deliberately replace the entire `entry-content` region; surrounding article layout and identity remain. This can remove custom elements inside that region. |
 
-Targeted mode is available only on an `edit_article` preview. `metadata` supports `title` and `description`; description also supplies the existing OSJ listing excerpt. These updates synchronise the page title, social metadata and article structured data. Use exact patches for headings, links, paragraphs, related/series navigation and other existing HTML fields. For an intentional category/tag change, patch the article's `category-SLUG` / `tag-SLUG` classes and its visible taxonomy links/labels and relevant structured data together. Existing taxonomy archives are updated automatically; creating a new taxonomy/archive is outside this feature.
+Targeted mode is available only on an `edit_article` preview. `metadata` supports `title` and `description`; description also supplies the existing OSJ listing excerpt. These updates synchronise the page title, social metadata and article structured data. Use exact patches for headings, links, paragraphs, related/series navigation and other existing HTML fields. For an intentional category/tag change, patch the article's `category-SLUG` / `tag-SLUG` classes and its visible taxonomy links/labels and relevant structured data together. Existing taxonomy archives are updated automatically. Owners can enable [new tag archives](#optional-tag-archives) for the OSJ profile.
 
 For example, a typo correction:
 
@@ -74,7 +74,36 @@ The original article SHA-256 is checked before preparing a request and frozen be
 
 `request_rollback` reverses an edit by restoring its original article and affected listings, rather than deleting the article. Newly installed staged images are reversed with the same transaction. Rollback refuses files changed by later work. Existing draft/request/publication formats remain readable: new edit fields are optional, older drafts default to creation, and old publication/rollback records use the same before/after snapshots. No state migration or invalidation is required.
 
+## Optional tag archives
 
+The OSJ profile can add an article to existing tag archives and create missing ones. Generic sites and managed document adapters keep their existing file rules. Both archive options are off by default.
+
+1. Copy [the example template](../examples/tag-archive.html) into the static site as `templates/tag.html`. Adapt the branding, navigation and CSS to your site. Use only public content in this file. Keep the title separator, body class, canonical link, empty timeline and pagination element in the example.
+2. Add the following settings to your existing private configuration. A template path is relative to the site root. The template uses `{{tag}}` for escaped display text, `{{slug}}` for the URL segment and `{{canonical}}` for the absolute URL. Use those placeholders only in HTML text or quoted attributes.
+
+   ```json
+   {
+       "site_profile": "osj",
+       "osj_manage_pagination": true,
+       "osj_tag_template": "templates/tag.html"
+   }
+   ```
+
+3. Add the existing `wp-sitemap-taxonomies-post_tag-1.xml` to the editable list with `php bin/configure-site.php --add-editable wp-sitemap-taxonomies-post_tag-1.xml`. Review the dry run, then repeat with `--apply`. The sitemap must be a standard XML sitemap URL set. The service account needs to read the template and write to the tag and sitemap directories.
+4. Use a full HTML preview with matching classes and visible footer links, or edit an existing article. Here is the relevant fragment.
+
+   ```html
+   <article class="post category-build-diary tag-php-tools">
+       <div class="entry-content"><p>Article body</p></div>
+       <footer>
+           <div class="post-tags"><a rel="tag" href="/tag/php-tools/">PHP Tools</a></div>
+       </footer>
+   </article>
+   ```
+
+The planner takes tag slugs from the main article's classes. Each new tag needs one matching footer link. Use lowercase ASCII letters and digits separated by single hyphens, up to 80 characters. The visible label supplies the capitalisation. A link in the article body alone cannot create an archive.
+
+Setting `osj_tag_template` authorises the planner to maintain the exact `tag/SLUG/index.html` files for the article's previous and proposed tags. The permission lasts for that request and the editable list stays unchanged. New directories, cards and sitemap entries appear in the same review. An occupied destination, duplicate sitemap entry or missing archive for a previously used tag stops the request. Removing the last article leaves the tag index in place. A rollback of the original creation removes the new files and empty directories if they still match the approved state.
 
 ## Generic publication example
 
